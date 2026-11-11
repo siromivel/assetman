@@ -1,0 +1,35 @@
+[tools]
+# vectorbt depends on numba, which lags new CPython releases — keep this pinned.
+python = "3.12"
+uv = "latest"
+
+[env]
+# Auto-create/activate the uv-managed venv when entering the directory.
+_.python.venv = { path = ".venv", create = true }
+
+[settings]
+python.uv_venv_auto = true
+
+[tasks.sync]
+description = "Install/refresh dependencies"
+run = "uv sync"
+
+[tasks.test]
+description = "Run test suite"
+run = "uv run pytest"
+
+[tasks.lint]
+description = "Lint and format-check"
+run = ["uv run ruff check .", "uv run ruff format --check ."]
+
+[tasks.fmt]
+description = "Auto-format and fix lint"
+run = ["uv run ruff format .", "uv run ruff check --fix ."]
+
+[tasks.backtest]
+description = "Run a sample backtest (pass args after --)"
+run = "uv run assetman"
+
+[tasks.lab]
+description = "Launch JupyterLab"
+run = "uv run jupyter lab notebooks"
