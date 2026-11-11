@@ -1,0 +1,20 @@
+{:paths ["src"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.6"}
+        org.clojure/tools.cli {:mvn/version "1.4.256"}
+        clj-python/libpython-clj {:mvn/version "2.026"}}
+ ;; libpython-clj loads libpython via JNA; JDK 21+ warns without this.
+ :aliases
+ {:jvm {:jvm-opts ["--enable-native-access=ALL-UNNAMED"]}
+  :run {:extra-paths []
+        :jvm-opts ["--enable-native-access=ALL-UNNAMED"]
+        :main-opts ["-m" "assetman.platform.cli"]}
+  :dev {:extra-paths ["dev" "test"]
+        :jvm-opts ["--enable-native-access=ALL-UNNAMED"]}
+  :nrepl {:extra-deps {nrepl/nrepl {:mvn/version "1.8.0"}
+                       cider/cider-nrepl {:mvn/version "0.64.1"}}
+          :main-opts ["-m" "nrepl.cmdline" "--middleware" "[cider.nrepl/cider-middleware]"]}
+  :test {:extra-paths ["test"]
+         :extra-deps {io.github.cognitect-labs/test-runner
+                      {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
+         :jvm-opts ["--enable-native-access=ALL-UNNAMED"]
+         :exec-fn cognitect.test-runner.api/test}}}

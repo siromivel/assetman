@@ -25,6 +25,8 @@ def main(argv: list[str] | None = None) -> None:
         if args.offline
         else load_prices(args.symbols, start=args.start, end=args.end)
     )
+    if getattr(close, "ndim", 1) == 2 and close.shape[1] == 1:
+        close = close.iloc[:, 0]
 
     if args.sweep:
         pf = ma_crossover_sweep(close)

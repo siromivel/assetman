@@ -8,3 +8,10 @@ data/*
 !data/.gitkeep
 *.html
 .env
+# Clojure
+.cpcache/
+.clj-kondo/.cache/
+.lsp/
+.nrepl-port
+# dtype-next/libpython-clj runtime-generated JNA classes
+platform/classes/
