@@ -1,0 +1,180 @@
+(ns assetman.platform.catalog
+  "SQLite catalog: ingest runs, series coverage and the dead-letter queue.
+  SQLite (WAL) so the API server and CLI processes can use it concurrently."
+  (:require [clojure.string :as str]
+            [jsonista.core :as json]
+            [next.jdbc :as jdbc]
+            [next.jdbc.result-set :as rs])
+  (:import (java.lang ProcessHandle)
+           (java.time Instant)))
+
+(def ^:private opts {:builder-fn rs/as-unqualified-lower-maps})
+
+(def ^:private ddl
+  ["PRAGMA journal_mode=WAL"
+   "CREATE TABLE IF NOT EXISTS ingest_runs (
+      id INTEGER PRIMARY KEY, source TEXT NOT NULL, symbol TEXT NOT NULL, interval TEXT NOT NULL,
+      req_start TEXT, req_end TEXT, started_at TEXT NOT NULL, finished_at TEXT,
+      status TEXT NOT NULL,            -- running | ok | partial | failed
+      fetched INTEGER DEFAULT 0, loaded INTEGER DEFAULT 0, dead_lettered INTEGER DEFAULT 0,
+      error TEXT)"
+   "CREATE TABLE IF NOT EXISTS series (
+      source TEXT NOT NULL, symbol TEXT NOT NULL, interval TEXT NOT NULL,
+      first_ts TEXT, last_ts TEXT, rows INTEGER, updated_at TEXT,
+      PRIMARY KEY (source, symbol, interval))"
+   "CREATE TABLE IF NOT EXISTS dead_letters (
+      id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES ingest_runs(id),
+      source TEXT NOT NULL, symbol TEXT NOT NULL, interval TEXT NOT NULL,
+      stage TEXT NOT NULL,             -- fetch | parse | validate | load
+      error TEXT, payload TEXT,        -- JSON: {request, record?|payload?}
+      created_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+      last_attempt_at TEXT, resolved_at TEXT)"
+   "CREATE INDEX IF NOT EXISTS dead_letters_open ON dead_letters (resolved_at, source, symbol)"
+   ;; Backtest registry. id = content hash of (normalized spec, data fingerprint, engine
+   ;; version), so identical requests share one row and one stored result.
+   "CREATE TABLE IF NOT EXISTS backtests (
+      id TEXT PRIMARY KEY, status TEXT NOT NULL,  -- queued | running | done | failed
+      strategy TEXT NOT NULL, symbols TEXT NOT NULL, source TEXT, interval TEXT,
+      spec TEXT NOT NULL, data TEXT, engine_version TEXT,
+      metrics TEXT, error TEXT, result_bytes INTEGER,
+      created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, duration_ms INTEGER,
+      requests INTEGER NOT NULL DEFAULT 1, last_requested_at TEXT NOT NULL,
+      worker TEXT)                               -- pid@host executing a queued/running run"
+   "CREATE INDEX IF NOT EXISTS backtests_recent ON backtests (last_requested_at)"])
+
+(defn- now [] (str (Instant/now)))
+
+(defn open! [path]
+  (let [ds (jdbc/get-datasource {:dbtype "sqlite" :dbname (str path) :busy_timeout 5000})]
+    (doseq [stmt ddl] (jdbc/execute! ds [stmt]))
+    ds))
+
+(defn start-run! [ds {:keys [source symbol interval start end]}]
+  (:id (jdbc/execute-one! ds ["INSERT INTO ingest_runs (source, symbol, interval, req_start, req_end, started_at, status)
+                               VALUES (?,?,?,?,?,?, 'running') RETURNING id"
+                              source symbol interval (some-> start str) (some-> end str) (now)] opts)))
+
+(defn finish-run! [ds run-id {:keys [status fetched loaded dead-lettered error]}]
+  (jdbc/execute! ds ["UPDATE ingest_runs SET finished_at=?, status=?, fetched=?, loaded=?, dead_lettered=?, error=?
+                      WHERE id=?" (now) status fetched loaded dead-lettered error run-id]))
+
+(defn runs [ds {:keys [limit] :or {limit 20}}]
+  (jdbc/execute! ds ["SELECT * FROM ingest_runs ORDER BY id DESC LIMIT ?" limit] opts))
+
+(defn series [ds {:keys [source symbol interval]}]
+  (jdbc/execute-one! ds ["SELECT * FROM series WHERE source=? AND symbol=? AND interval=?"
+                         source symbol interval] opts))
+
+(defn all-series [ds]
+  (jdbc/execute! ds ["SELECT * FROM series ORDER BY source, symbol, interval"] opts))
+
+(defn upsert-series! [ds {:keys [source symbol interval]} {:keys [first_ts last_ts rows]}]
+  (jdbc/execute! ds ["INSERT INTO series VALUES (?,?,?,?,?,?,?)
+                      ON CONFLICT (source, symbol, interval) DO UPDATE SET
+                        first_ts=excluded.first_ts, last_ts=excluded.last_ts,
+                        rows=excluded.rows, updated_at=excluded.updated_at"
+                     source symbol interval first_ts last_ts rows (now)]))
+
+(defn add-dead-letters! [ds run-id {:keys [source symbol interval]} letters]
+  (when (seq letters)
+    (jdbc/with-transaction [tx ds]
+      (doseq [{:keys [stage error payload]} letters]
+        (jdbc/execute! tx ["INSERT INTO dead_letters (run_id, source, symbol, interval, stage, error, payload, created_at)
+                            VALUES (?,?,?,?,?,?,?,?)"
+                           run-id source symbol interval (name stage) error
+                           (json/write-value-as-string payload) (now)])))))
+
+(defn dead-letters
+  "Unresolved letters by default. Filters: :ids :source :symbol :stage :all? :limit."
+  [ds {:keys [ids source symbol stage all? limit] :or {limit 100}}]
+  (let [clauses (cond-> []
+                  (not all?) (conj ["resolved_at IS NULL"])
+                  (seq ids) (conj (into [(str "id IN (" (str/join "," (repeat (count ids) "?")) ")")] ids))
+                  source (conj ["source = ?" source])
+                  symbol (conj ["symbol = ?" symbol])
+                  stage (conj ["stage = ?" (name stage)]))
+        where (when (seq clauses) (str " WHERE " (str/join " AND " (map first clauses))))]
+    (->> (jdbc/execute! ds (into [(str "SELECT * FROM dead_letters" where " ORDER BY id LIMIT ?")]
+                                 (concat (mapcat rest clauses) [limit])) opts)
+         (mapv #(update % :payload json/read-value)))))
+
+(defn attempt-failed! [ds id error]
+  (jdbc/execute! ds ["UPDATE dead_letters SET attempts=attempts+1, last_attempt_at=?, error=? WHERE id=?"
+                     (now) error id]))
+
+(defn resolve! [ds id]
+  (jdbc/execute! ds ["UPDATE dead_letters SET attempts=attempts+1, last_attempt_at=?, resolved_at=? WHERE id=?"
+                     (now) (now) id]))
+
+;; ── backtest registry ───────────────────────────────────────────────────────
+
+(def ^:private json-cols [:symbols :spec :data :metrics])
+
+(defn- decode-backtest [row]
+  (when row
+    (reduce (fn [r k] (update r k #(some-> % (json/read-value json/keyword-keys-object-mapper))))
+            row json-cols)))
+
+(defn backtest [ds id]
+  (decode-backtest (jdbc/execute-one! ds ["SELECT * FROM backtests WHERE id=?" id] opts)))
+
+(defn backtests
+  "Most recently requested first. Filters: :strategy :symbol :status :limit."
+  [ds {:keys [strategy symbol status limit] :or {limit 50}}]
+  (let [clauses (cond-> []
+                  strategy (conj ["strategy = ?" strategy])
+                  symbol (conj ["EXISTS (SELECT 1 FROM json_each(symbols) WHERE value = ?)" symbol])
+                  status (conj ["status = ?" status]))
+        where (when (seq clauses) (str " WHERE " (str/join " AND " (map first clauses))))]
+    (mapv decode-backtest
+          (jdbc/execute! ds (into [(str "SELECT * FROM backtests" where
+                                        " ORDER BY last_requested_at DESC LIMIT ?")]
+                                  (concat (mapcat rest clauses) [limit])) opts))))
+
+(def this-worker
+  (str (.pid (ProcessHandle/current)) "@" (.getHostName (java.net.InetAddress/getLocalHost))))
+
+(defn- orphaned?
+  "A queued/running run whose worker process on this host no longer exists (crashed
+  CLI, restarted server). Runs owned by other hosts are left alone."
+  [{:keys [status worker]}]
+  (and (#{"queued" "running"} status)
+       (let [[pid host] (some-> worker (str/split #"@" 2))]
+         (and (= host (second (str/split this-worker #"@" 2)))
+              (not= worker this-worker)
+              (not (.isPresent (ProcessHandle/of (parse-long pid))))))))
+
+(defn claim-backtest!
+  "Register a request for run `id`. Inserts a queued row if new; re-queues a failed
+  or orphaned run; otherwise just counts the request. Returns {:row .. :enqueue? bool}."
+  [ds {:keys [id spec data engine-version worker]}]
+  (jdbc/with-transaction [tx ds]
+    (let [existing (backtest tx id)
+          ts (now)]
+      (cond
+        (nil? existing)
+        (do (jdbc/execute! tx ["INSERT INTO backtests (id, status, strategy, symbols, source, interval, spec, data,
+                                engine_version, created_at, last_requested_at, worker)
+                                VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                               id (:strategy spec) (json/write-value-as-string (:symbols spec))
+                               (:source spec) (:interval spec) (json/write-value-as-string spec)
+                               (json/write-value-as-string data) engine-version ts ts worker])
+            {:row (backtest tx id) :enqueue? true})
+
+        (or (= "failed" (:status existing)) (orphaned? existing))
+        (do (jdbc/execute! tx ["UPDATE backtests SET status='queued', error=NULL, requests=requests+1,
+                                last_requested_at=?, worker=? WHERE id=?" ts worker id])
+            {:row (backtest tx id) :enqueue? true})
+
+        :else
+        (do (jdbc/execute! tx ["UPDATE backtests SET requests=requests+1, last_requested_at=? WHERE id=?" ts id])
+            {:row (backtest tx id) :enqueue? false})))))
+
+(defn backtest-started! [ds id]
+  (jdbc/execute! ds ["UPDATE backtests SET status='running', started_at=? WHERE id=?" (now) id]))
+
+(defn backtest-finished! [ds id {:keys [status metrics error result-bytes duration-ms]}]
+  (jdbc/execute! ds ["UPDATE backtests SET status=?, metrics=?, error=?, result_bytes=?, duration_ms=?,
+                      finished_at=? WHERE id=?"
+                     status (some-> metrics json/write-value-as-string) error result-bytes duration-ms
+                     (now) id]))

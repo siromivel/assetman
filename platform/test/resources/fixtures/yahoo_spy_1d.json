@@ -1,0 +1,4 @@
+{"chart":{"result":[{"meta":{"currency":"USD","symbol":"SPY","exchangeTimezoneName":"America/New_York","dataGranularity":"1d"},
+"timestamp":[1730122200,1730208600,1730295000],
+"indicators":{"quote":[{"open":[582.58,579.85,null],"high":[582.71,582.91,583.32],"low":[580.52,578.43,579.29],"close":[580.83,581.77,580.01],"volume":[30174700,42899700,41435800]}],
+"adjclose":[{"adjclose":[567.73,568.65,566.92]}]}}],"error":null}}
