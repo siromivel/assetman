@@ -1,39 +1,153 @@
 (ns assetman.platform.cli
-  (:require [assetman.platform.engine :as engine]
+  (:require [assetman.platform.api :as api]
+            [assetman.platform.backtests :as backtests]
+            [assetman.platform.catalog :as catalog]
+            [assetman.platform.etl :as etl]
+            [assetman.platform.system :as system]
             [clojure.pprint :as pp]
             [clojure.string :as str]
             [clojure.tools.cli :as cli])
   (:gen-class))
 
-(def options
-  [[nil "--fast N" "Fast MA window" :default 20 :parse-fn parse-long]
-   [nil "--slow N" "Slow MA window" :default 50 :parse-fn parse-long]
-   [nil "--start DATE" "Start date (ISO)" :default "2018-01-01"]
-   [nil "--end DATE" "End date (ISO)"]
-   [nil "--offline" "Use synthetic prices instead of Yahoo"]
-   ["-h" "--help"]])
+(def ^:private usage-text
+  "Usage: platform <command> [args] [options]
 
-(defn usage [summary]
-  (str/join \newline ["Usage: platform STRATEGY SYMBOL [options]" "" summary]))
+Commands:
+  serve                       start the HTTP API (docs at /api-docs)
+  ingest SOURCE SYMBOL...     fetch + store bars (incremental)
+  series                      list stored series
+  ingest-runs                 recent ingest runs
+  dlq [list|retry] [ID...]    inspect / replay the dead-letter queue
+  strategies                  strategies and their parameters
+  backtest STRATEGY SYMBOL    run a backtest (deduplicated; auto-ingests missing data)
+  backtests [ID]              list past backtests, or show one
+
+Sources: yahoo (1d 1wk 1h), binance (1m 5m 15m 1h 4h 1d 1wk)
+Run `platform <command> --help` for options.")
+
+(def ^:private series-opts
+  [["-i" "--interval INTERVAL" "Bar interval" :default "1d"]
+   [nil "--start DATE" "Start (ISO date or instant)"]
+   [nil "--end DATE" "End (ISO date or instant)"]])
+
+(def ^:private command-opts
+  {"ingest" (conj series-opts [nil "--force" "Re-fetch the full range instead of only gaps"])
+   "serve" [["-p" "--port PORT" "Port" :default 8080 :parse-fn parse-long]
+            [nil "--host HOST" "Bind address" :default "127.0.0.1"]]
+   "series" []
+   "strategies" []
+   "ingest-runs" [["-n" "--limit N" "How many" :default 20 :parse-fn parse-long]]
+   "backtests" [["-n" "--limit N" "How many" :default 20 :parse-fn parse-long]
+                [nil "--strategy NAME" "Filter by strategy"]
+                [nil "--symbol SYMBOL" "Filter by symbol"]]
+   "dlq" [[nil "--all" "Include resolved letters"]
+          ["-s" "--source SOURCE" "Filter by source"]]
+   "backtest" (into series-opts
+                    [["-s" "--source SOURCE" "Data source" :default "yahoo"]
+                     ["-p" "--param KEY=VALUE" "Strategy/portfolio param (repeatable)"
+                      :multi true :default {}
+                      :update-fn (fn [m kv] (let [[k v] (str/split kv #"=" 2)]
+                                              (assoc m (keyword k) (or (parse-long v) (parse-double v)
+                                                                       ({"true" true "false" false} v) v))))]
+                     [nil "--offline" "Use synthetic prices (no data store)"]])})
+
+(defn- table [ks rows]
+  (if (seq rows) (pp/print-table ks rows) (println "(none)")))
+
+(defn- ingest [sys [source & symbols] {:keys [interval start end force]}]
+  (when (or (nil? source) (empty? symbols))
+    (throw (ex-info "usage: ingest SOURCE SYMBOL... [--interval 1d]" {:usage true})))
+  (let [results (doall (for [sym symbols]
+                         (etl/ingest! sys {:source source :symbol sym :interval interval
+                                           :start start :end end :force? (boolean force)})))]
+    (table [:source :symbol :interval :status :windows :fetched :loaded :dead-lettered] results)
+    (if (some #(= "failed" (:status %)) results) 1 0)))
+
+(defn- dlq [sys [sub & ids] {:keys [all source]}]
+  (let [filters {:ids (seq (map parse-long ids)) :all? all :source source}]
+    (case (or sub "list")
+      "list" (do (table [:id :source :symbol :interval :stage :attempts :resolved_at :error]
+                        (map #(update % :error (fn [e] (some-> e (subs 0 (min 80 (count e))))))
+                             (catalog/dead-letters (:catalog sys) filters)))
+                 0)
+      "retry" (do (println (etl/retry-dead-letters! sys filters)) 0)
+      (throw (ex-info (str "unknown dlq subcommand " sub) {:usage true})))))
+
+(defn- print-stats [stats]
+  (pp/print-table [:name :value] stats))
+
+(defn- run-summary [{:keys [id status metrics requests] :as run}]
+  (merge {:id id :status status :requests requests
+          :strategy (:strategy run) :symbols (str/join "," (:symbols run))
+          :interval (:interval run) :last_requested_at (:last_requested_at run)}
+         (select-keys metrics [:total_return_pct :sharpe :max_drawdown_pct :trades])))
+
+(defn- backtest [sys [strategy symbol] {:keys [source interval start end param offline]}]
+  (when-not (and strategy symbol)
+    (throw (ex-info "usage: backtest STRATEGY SYMBOL [--source yahoo --interval 1d -p fast=10]"
+                    {:usage true})))
+  (let [run (backtests/submit! sys {:strategy strategy :symbols [symbol] :source source
+                                    :interval interval :start start :end end
+                                    :params param :offline (boolean offline)}
+                               {:wait-ms (* 60 60 1000) :result? true})]
+    (println (str "run " (:id run) (when (:cached? run) " (cached)")))
+    (if (= "done" (:status run))
+      (do (print-stats (get-in run [:result :stats])) 0)
+      (do (println (str "status: " (:status run) " " (:error run))) 1))))
+
+(defn- show-backtests [sys [id] opts]
+  (if id
+    (if-let [run (backtests/get-run sys id {:result? true})]
+      (do (pp/pprint (dissoc run :result :worker))
+          (some-> run :result :stats print-stats)
+          0)
+      (do (println "no such backtest" id) 1))
+    (do (table [:id :status :strategy :symbols :interval :total_return_pct :sharpe :max_drawdown_pct
+                :trades :requests :last_requested_at]
+               (map run-summary (backtests/list-runs sys opts)))
+        0)))
+
+(defn- strategies [sys]
+  (doseq [{:keys [name doc params]} (backtests/strategies sys)]
+    (println (str name " — " doc))
+    (table [:name :type :default] params)
+    (println))
+  0)
+
+(defn run
+  "CLI entry point returning an exit code (REPL-friendly; -main exits with it)."
+  [& args]
+  (let [[cmd & more] args
+        spec (get command-opts cmd)]
+    (if (or (nil? spec) (#{"-h" "--help"} cmd))
+      (do (println usage-text) (if (nil? cmd) 1 0))
+      (let [{:keys [options arguments errors summary]}
+            (cli/parse-opts more (conj spec ["-h" "--help"]))]
+        (cond
+          (:help options) (do (println (str "platform " cmd " [options]\n\n" summary)) 0)
+          errors (do (binding [*out* *err*] (println (str/join \newline errors))) 1)
+          :else
+          (try
+            (let [sys (system/open)]
+              (case cmd
+                "ingest" (ingest sys arguments options)
+                "serve" (do (api/start! sys (assoc options :join? true)) 0)
+                "series" (do (table [:source :symbol :interval :first_ts :last_ts :rows :updated_at]
+                                    (catalog/all-series (:catalog sys))) 0)
+                "strategies" (strategies sys)
+                "backtests" (show-backtests sys arguments options)
+                "ingest-runs" (do (table [:id :source :symbol :interval :status :fetched :loaded :dead_lettered :started_at]
+                                  (catalog/runs (:catalog sys) options)) 0)
+                "dlq" (dlq sys arguments options)
+                "backtest" (backtest sys arguments options)))
+            (catch clojure.lang.ExceptionInfo e
+              (binding [*out* *err*]
+                (println (ex-message e))
+                (when-let [extra (not-empty (dissoc (ex-data e) :type :usage))]
+                  (println (pr-str extra))))
+              1)))))))
 
 (defn -main [& args]
-  (let [{:keys [options arguments errors summary]} (cli/parse-opts args options)
-        [strategy symbol] arguments]
-    (cond
-      (:help options) (println (usage summary))
-      (or errors (nil? strategy))
-      (do (binding [*out* *err*]
-            (println (str/join \newline (or errors ["missing STRATEGY"])))
-            (println (usage summary)))
-          (System/exit 1))
-      :else
-      (let [{:keys [fast slow start end offline]} options
-            res (engine/run-backtest engine/default-engine
-                                     {:strategy strategy
-                                      :symbols [(or symbol "SPY")]
-                                      :start start :end end
-                                      :offline (boolean offline)
-                                      :params {:fast fast :slow slow}})]
-        (pp/print-table [:stat :value]
-                        (for [[k v] (:stats res)] {:stat k :value v}))
-        (shutdown-agents)))))
+  (let [code (apply run args)]
+    (shutdown-agents)
+    (System/exit code)))

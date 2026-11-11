@@ -11,6 +11,8 @@ clj-kondo = "latest"
 _.python.venv = { path = "engine/.venv", create = true }
 # The Clojure platform embeds this interpreter via libpython-clj.
 ASSETMAN_PYTHON = "{{config_root}}/engine/.venv/bin/python"
+# Shared market-data store: platform writes, engine reads.
+ASSETMAN_DATA_DIR = "{{config_root}}/data"
 
 [settings]
 python.uv_venv_auto = true

@@ -12,20 +12,90 @@ Hybrid monorepo:
 | `engine/`   | Python 3.12 + [vectorbt]     | strategies, simulation, backtest stats                      |
 | `platform/` | Clojure (JVM 21)             | ETL/storage, run registry, API, MCP, web UI, CLI (growing)  |
 
-The platform talks to the engine only through **one contract**:
+The platform talks to the engine only through **one small contract**:
 
 ```
-run_backtest(spec) -> {spec, stats, equity: {index, values}}
-spec = {strategy, symbols, start?, end?, params?, offline?}
+describe_strategies() -> [{name, doc, params: [{name, type, default}]}]
+code_version()        -> str
+run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values}, trades}
+spec = {strategy, symbols, source?, interval?, start?, end?, params?, offline?, data_dir?}
 ```
 
-- Python: `assetman.api.run_backtest` (`engine/src/assetman/api.py`). Plain, JSON-safe data in and out.
+- Python: `assetman.api` (`engine/src/assetman/api.py`). Plain, JSON-safe data in and out.
 - Clojure: the `Engine` protocol in `platform/src/assetman/platform/engine.clj`. The default
   `PythonEngine` embeds CPython via [libpython-clj]. An out-of-process engine (HTTP/Arrow,
   or a future Go/Rust engine) can implement the same protocol.
 
 New strategies go in `engine/src/assetman/strategies/` and get registered in
 `STRATEGIES` in `api.py`.
+
+## Data layer (ETL)
+
+The platform ingests market data. The engine only reads it, so backtests never hit external APIs.
+
+```
+Source (per feed)                 etl.clj                              data/
+  windows  → API-sized requests   extract   fetch + retry/backoff      bars/<source>/<interval>/<symbol>/<year>.parquet
+  fetch    → raw payload          transform record->bar + validate     catalog.sqlite
+  records  → raw records          load      parquet merge (dedupe)       ingest_runs, series, dead_letters
+  record->bar  ← the serializer   DLQ       anything that failed
+```
+
+- **Sources:** `yahoo` (equities/ETFs/indices: 1d, 1wk, 1h) and `binance` (crypto spot:
+  1m–1wk). To add a feed, implement `assetman.platform.source/Source` and register it in
+  `system.clj/sources`.
+- **Canonical bars:** `ts` (UTC; daily and weekly bars use the exchange-local session date),
+  OHLC, `adj_close` (nullable), `volume`. Defined in `bars.clj`. The engine reads them in
+  `engine/src/assetman/data.py`.
+- **Incremental:** ingest fetches only what's missing, re-pulling a 2-bar overlap at the end
+  so partial bars get completed. `--start` earlier than what's stored backfills the head.
+  `--force` re-fetches everything.
+- **Storage:** writes merge into year files through DuckDB and replace them atomically.
+  The newest ingest of a timestamp wins.
+- **Dead-letter queue:** fetch failures (after retries) store the request. Parse and
+  validation failures store the raw record. `dlq retry` replays them through the
+  current code, so you can fix a serializer and then replay.
+
+## Backtest registry
+
+Every backtest request goes through `assetman.platform.backtests`. The CLI, the HTTP API
+and (later) MCP all share it.
+
+- **Identity:** a run's id is the hash of three things:
+  1. the normalized spec: strategy defaults filled in, params typed, dates canonical;
+  2. a content fingerprint of the exact bars in the requested range;
+  3. the engine's code version (engine source plus the vectorbt, numba, numpy and pandas versions).
+
+  Identical requests return the stored result; for example, `{}` and `{"fast": 20}` are the
+  same run. Revised data in range, or changed engine code, produces a new run.
+- **Storage:** one row per run in the `backtests` table in `catalog.sqlite`, with the headline
+  metrics and a request counter. The full result (stats, equity curve, trades) is stored
+  once at `data/backtests/<id>.json.gz`.
+- **Execution:** runs go through a single background worker. The embedded engine
+  holds Python's GIL, so more workers wouldn't help. Concurrent identical requests share
+  one execution. Failed runs, and runs whose owning process died, run again on resubmit.
+
+## HTTP API
+
+`mise run platform -- serve [--port 8080]`. Interactive docs are at `/api-docs` and the
+spec at `/openapi.json`.
+
+| Method | Path                      | Purpose                                                |
+| ------ | ------------------------- | ------------------------------------------------------ |
+| GET    | `/api/strategies`         | strategies + params with defaults                      |
+| POST   | `/api/backtests`          | submit; 202 + link while running, `wait` (s) to block  |
+| GET    | `/api/backtests`          | past runs (deduplicated); filter strategy/symbol/status |
+| GET    | `/api/backtests/{id}`     | one run + result (`?result=false` for metadata only)   |
+| GET    | `/api/series`             | stored data coverage                                   |
+| POST   | `/api/ingest`             | ingest symbols                                         |
+| GET    | `/api/ingest/runs`        | ingest history                                         |
+| GET    | `/api/dead-letters`       | DLQ                                                    |
+| POST   | `/api/dead-letters/retry` | replay DLQ                                             |
+
+```sh
+curl -s localhost:8080/api/backtests -H 'Content-Type: application/json' \
+  -d '{"strategy":"ma_crossover","symbols":["SPY"],"start":"2018-01-01","params":{"fast":10},"wait":60}'
+```
 
 [vectorbt]: https://vectorbt.dev
 [libpython-clj]: https://github.com/clj-python/libpython-clj
@@ -49,7 +119,7 @@ mise run sync
 | `mise run test`        | pytest + Clojure tests (offline, synthetic data)     |
 | `mise run lint`        | ruff + clj-kondo                                     |
 | `mise run py:fmt`      | ruff auto-fix + format                               |
-| `mise run platform`    | Clojure CLI → engine (`-- --help` for args)          |
+| `mise run platform`    | Clojure CLI: serve, ingest, dlq, backtest(s), …      |
 | `mise run py:backtest` | Python CLI, incl. multi-symbol, `--sweep` and `--plot` |
 | `mise run clj:repl`    | nREPL with CIDER middleware (`dev/user.clj`)         |
 | `mise run lab`         | JupyterLab in `notebooks/`                           |
@@ -57,22 +127,34 @@ mise run sync
 Examples:
 
 ```sh
-mise run platform -- ma_crossover SPY --fast 20 --slow 50
-mise run platform -- ma_crossover SPY --offline
-mise run py:backtest -- SPY QQQ --sweep
+mise run platform -- ingest yahoo SPY QQQ ^GSPC
+mise run platform -- ingest binance BTCUSDT ETHUSDT --interval 1h
+mise run platform -- series
+mise run platform -- dlq            # list; `dlq retry [ID...]` to replay
+mise run platform -- serve --port 8080
+mise run platform -- strategies
+mise run platform -- backtest ma_crossover SPY --start 2018-01-01 -p fast=10 -p slow=40
+mise run platform -- backtest ma_crossover BTCUSDT --source binance --interval 1h
+mise run platform -- backtests          # the registry; `backtests ID` shows one run
+mise run platform -- ingest-runs
+mise run py:backtest -- SPY QQQ --sweep   # reads the same store
 ```
 
 ## Layout
 
 ```
 engine/                 Python package `assetman`
-  src/assetman/api.py   run_backtest contract + strategy registry
-  src/assetman/data.py  Yahoo (vbt.YFData) + synthetic GBM prices
+  src/assetman/api.py   engine contract + strategy registry
+  src/assetman/data.py  reads the parquet store + synthetic GBM prices
   src/assetman/strategies/
 platform/               Clojure project (deps.edn)
   src/assetman/platform/engine.clj   Engine protocol + libpython-clj bridge
+  src/assetman/platform/backtests.clj  run registry (dedup, worker, result blobs)
+  src/assetman/platform/api.clj      HTTP API (reitit + malli + OpenAPI)
+  src/assetman/platform/{source,bars,etl,store,catalog}.clj   data layer
+  src/assetman/platform/sources/     yahoo, binance
   src/assetman/platform/cli.clj
 docs/                   specs
 notebooks/              research
-data/                   local data (git-ignored)
+data/                   market-data store + catalog (git-ignored)
 ```

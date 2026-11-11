@@ -1,0 +1,106 @@
+(ns assetman.platform.etl-test
+  (:require [assetman.platform.bars :as bars]
+            [assetman.platform.catalog :as catalog]
+            [assetman.platform.etl :as etl]
+            [assetman.platform.source :as source]
+            [assetman.platform.store :as store]
+            [assetman.platform.test-util :refer [temp-system]]
+            [clojure.test :refer [deftest is testing]])
+  (:import (java.time Duration Instant)))
+
+(def ^:private day (Duration/ofDays 1))
+(def ^:private t0 (Instant/parse "2024-01-01T00:00:00Z"))
+(def ^:private no-wait {:attempts 2 :base-ms 1})
+
+(defn fake-source
+  "Daily bars, 5-day windows. `state` controls failures:
+   :down-windows   set of window starts whose fetch throws (retryable)
+   :bad-day        epoch-day of a record whose close is a string (parse error)
+   :calls          atom counting fetches"
+  [state]
+  (reify source/Source
+    (source-id [_] "fake")
+    (supported-intervals [_] #{"1d"})
+    (default-start [_ _] t0)
+    (windows [_ req] (source/time-windows req (.multipliedBy day 5)))
+    (fetch [_ {:keys [^Instant start ^Instant end]}]
+      (swap! (:calls @state) inc)
+      (when ((:down-windows @state) start)
+        (throw (ex-info "503" {:retryable? true})))
+      (vec (for [d (range (.toEpochDay (bars/instant->date start)) (.toEpochDay (bars/instant->date end)))]
+             {"day" d "close" (if (= d (:bad-day @state)) "oops" (double d))})))
+    (records [_ _ payload] payload)
+    (record->bar [_ _ {:strs [day close]}]
+      (let [c (double close)]
+        {:ts (.atStartOfDay (java.time.LocalDate/ofEpochDay day))
+         :open c :high c :low c :close c :volume 1.0 :adj-close nil}))))
+
+(deftest plan-is-incremental
+  (let [src (fake-source (atom {}))
+        end (.plus t0 (.multipliedBy day 30))]
+    (is (= [{:interval "1d" :start t0 :end end}]
+           (etl/plan src nil {:interval "1d" :end end})))
+    (testing "existing series → only the tail (2-bar overlap)"
+      (is (= [{:interval "1d" :start (.plus t0 (.multipliedBy day 8)) :end end}]
+             (etl/plan src {:first_ts "2024-01-01T00:00" :last_ts "2024-01-11T00:00"}
+                       {:interval "1d" :end end}))))
+    (testing "explicit earlier start → head gap + tail"
+      (is (= 2 (count (etl/plan src {:first_ts "2024-01-05T00:00" :last_ts "2024-01-11T00:00"}
+                                {:interval "1d" :start t0 :end end})))))))
+
+(deftest ingest-dead-letters-and-replay
+  (let [state (atom {:down-windows #{(.plus t0 (.multipliedBy day 5))}
+                     :bad-day (+ 2 (.toEpochDay (bars/instant->date t0)))
+                     :calls (atom 0)})
+        sys (temp-system {"fake" (fake-source state)})
+        series {:source "fake" :symbol "F" :interval "1d"}
+        end (.plus t0 (.multipliedBy day 15))
+        run (etl/ingest! sys (assoc series :end end) no-wait)]
+    (testing "one window down, one bad record → partial run, both dead-lettered"
+      (is (= "partial" (:status run)))
+      (is (= 3 (:windows run)))
+      (is (= 9 (:loaded run)))           ; 15 days - 5 (down window) - 1 (bad record)
+      (is (= #{"fetch" "parse"} (set (map :stage (catalog/dead-letters (:catalog sys) {})))))
+      (is (= 4 @(:calls @state)) "retryable fetch was retried once"))
+    (testing "catalog tracks coverage"
+      (is (= 9 (:rows (catalog/series (:catalog sys) series)))))
+    (testing "replay while still broken → attempts recorded, nothing resolved"
+      (is (= {:resolved 0 :failed 2} (etl/retry-dead-letters! sys {} no-wait)))
+      (is (every? #(= 1 (:attempts %)) (catalog/dead-letters (:catalog sys) {}))))
+    (testing "after the feed recovers and the serializer is fixed, replay resolves everything"
+      (swap! state assoc :down-windows #{} :bad-day nil)
+      ;; the parse letter replays the stored record; simulate a serializer fix by
+      ;; swapping the source for one that tolerates the stored value
+      (let [fixed (reify source/Source
+                    (source-id [_] "fake")
+                    (supported-intervals [_] #{"1d"})
+                    (default-start [_ _] t0)
+                    (windows [_ req] (source/windows (fake-source state) req))
+                    (fetch [_ req] (source/fetch (fake-source state) req))
+                    (records [_ _ p] p)
+                    (record->bar [_ req {:strs [day close] :as rec}]
+                      (source/record->bar (fake-source state) req
+                                          (assoc rec "close" (if (= "oops" close) (double day) close)))))
+            sys (assoc sys :sources {"fake" fixed})]
+        (is (= {:resolved 2 :failed 0} (etl/retry-dead-letters! sys {} no-wait)))
+        (is (empty? (catalog/dead-letters (:catalog sys) {})))
+        (is (= 15 (count (store/read-bars (:data-dir sys) series))))
+        (is (= 15 (:rows (catalog/series (:catalog sys) series))))))))
+
+(deftest non-retryable-fetch-fails-fast
+  (let [calls (atom 0)
+        src (reify source/Source
+              (source-id [_] "x") (supported-intervals [_] #{"1d"}) (default-start [_ _] t0)
+              (windows [_ req] [req])
+              (fetch [_ _] (swap! calls inc) (throw (ex-info "400 bad symbol" {:retryable? false})))
+              (records [_ _ p] p) (record->bar [_ _ r] r))
+        sys (temp-system {"x" src})
+        run (etl/ingest! sys {:source "x" :symbol "BAD" :interval "1d"
+                              :end (.plus t0 day)} no-wait)]
+    (is (= "failed" (:status run)))
+    (is (= 1 @calls))))
+
+(deftest rejects-unsupported-interval
+  (let [sys (temp-system)]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"does not support interval"
+                          (etl/ingest! sys {:source "yahoo" :symbol "SPY" :interval "4h"})))))
