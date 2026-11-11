@@ -2,34 +2,82 @@
 # vectorbt depends on numba, which lags new CPython releases — keep this pinned.
 python = "3.12"
 uv = "latest"
+java = "temurin-21"
+clojure = "latest"
+clj-kondo = "latest"
 
 [env]
-# Auto-create/activate the uv-managed venv when entering the directory.
-_.python.venv = { path = ".venv", create = true }
+# Auto-create/activate the engine's uv-managed venv when entering the directory.
+_.python.venv = { path = "engine/.venv", create = true }
+# The Clojure platform embeds this interpreter via libpython-clj.
+ASSETMAN_PYTHON = "{{config_root}}/engine/.venv/bin/python"
 
 [settings]
 python.uv_venv_auto = true
 
-[tasks.sync]
-description = "Install/refresh dependencies"
+# ── engine (Python / vectorbt) ──────────────────────────────────────────────
+[tasks."py:sync"]
+description = "Install/refresh Python dependencies"
+dir = "engine"
 run = "uv sync"
 
-[tasks.test]
-description = "Run test suite"
+[tasks."py:test"]
+description = "Run Python tests"
+dir = "engine"
 run = "uv run pytest"
 
-[tasks.lint]
-description = "Lint and format-check"
+[tasks."py:lint"]
+description = "Ruff lint + format check"
+dir = "engine"
 run = ["uv run ruff check .", "uv run ruff format --check ."]
 
-[tasks.fmt]
-description = "Auto-format and fix lint"
+[tasks."py:fmt"]
+description = "Ruff auto-fix + format"
+dir = "engine"
 run = ["uv run ruff format .", "uv run ruff check --fix ."]
 
-[tasks.backtest]
-description = "Run a sample backtest (pass args after --)"
+[tasks."py:backtest"]
+description = "Python backtest CLI (pass args after --)"
+dir = "engine"
 run = "uv run assetman"
 
 [tasks.lab]
 description = "Launch JupyterLab"
-run = "uv run jupyter lab notebooks"
+dir = "engine"
+run = "uv run jupyter lab ../notebooks"
+
+# ── platform (Clojure) ──────────────────────────────────────────────────────
+[tasks."clj:test"]
+description = "Run Clojure tests"
+dir = "platform"
+depends = ["py:sync"]
+run = "clojure -X:test"
+
+[tasks."clj:lint"]
+description = "clj-kondo lint"
+dir = "platform"
+run = "clj-kondo --lint src test"
+
+[tasks."clj:repl"]
+description = "Start an nREPL (CIDER/Calva compatible)"
+dir = "platform"
+run = "clojure -M:dev:nrepl"
+
+[tasks.platform]
+description = "Clojure platform CLI (pass args after --)"
+dir = "platform"
+run = "clojure -M:run"
+
+# ── both ────────────────────────────────────────────────────────────────────
+[tasks.sync]
+description = "Install all dependencies"
+depends = ["py:sync"]
+run = "cd platform && clojure -P -M:test:dev:nrepl:run"
+
+[tasks.test]
+description = "Run all tests"
+depends = ["py:test", "clj:test"]
+
+[tasks.lint]
+description = "Lint everything"
+depends = ["py:lint", "clj:lint"]
