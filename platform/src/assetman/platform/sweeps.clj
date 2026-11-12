@@ -14,6 +14,7 @@
   range) can be turned into values with `parse-values`."
   (:require [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
+            [assetman.platform.jobs :as jobs]
             [assetman.platform.selection :as selection]
             [clojure.string :as str]))
 
@@ -102,7 +103,7 @@
     (assoc sw
            :cells cells
            :counts counts
-           :status (cond (some counts ["queued" "running"]) "running"
+           :status (cond (some counts jobs/pending-statuses) "running"
                          (zero? (counts "done" 0)) "failed"
                          :else "done")
            :best (when best

@@ -4,8 +4,10 @@
             [assetman.platform.catalog :as catalog]
             [assetman.platform.engine :as engine]
             [assetman.platform.etl :as etl]
+            [assetman.platform.ingest :as ingest-q]
             [assetman.platform.lockbox :as lockbox]
             [assetman.platform.mcp :as mcp]
+            [assetman.platform.refresh :as refresh]
             [assetman.platform.sweeps :as sweeps]
             [assetman.platform.system :as system]
             [assetman.platform.walkforward :as walkforward]
@@ -22,9 +24,12 @@
 
 Commands:
   serve                       start the web UI + HTTP API + MCP-over-HTTP (docs at /api-docs)
+                              and the scheduled data refresh (--no-refresh to skip)
   mcp                         MCP server on stdio (for Claude Code, Claude Desktop, …)
   ingest SOURCE SYMBOL...     fetch + store bars (incremental)
   series                      list stored series
+  refresh [now|status|on|off|delay N|pause|resume] [SOURCE/INTERVAL/SYMBOL]
+                              bring stale series up to date (now: once, e.g. from cron; --all)
   ingest-runs                 recent ingest runs
   dlq [list|retry] [ID...]    inspect / replay the dead-letter queue
   strategies                  strategies and their parameters
@@ -53,7 +58,9 @@ Run `platform <command> --help` for options.")
 (def ^:private command-opts
   {"ingest" (conj series-opts [nil "--force" "Re-fetch the full range instead of only gaps"])
    "serve" [["-p" "--port PORT" "Port" :default 8080 :parse-fn parse-long]
-            [nil "--host HOST" "Bind address" :default "127.0.0.1"]]
+            [nil "--host HOST" "Bind address" :default "127.0.0.1"]
+            [nil "--no-refresh" "Don't run the scheduled data refresh in this process"]]
+   "refresh" [[nil "--all" "now: every stored series, not just stale ones"]]
    "series" []
    "mcp" []
    "universe" [["-d" "--description TEXT" "Description (set)"]]
@@ -102,10 +109,10 @@ Run `platform <command> --help` for options.")
 (defn- ingest [sys [source & symbols] {:keys [interval start end force]}]
   (when (or (nil? source) (empty? symbols))
     (throw (ex-info "usage: ingest SOURCE SYMBOL... [--interval 1d]" {:usage true})))
-  (let [results (doall (for [sym symbols]
-                         (etl/ingest! sys {:source source :symbol sym :interval interval
-                                           :start start :end end :force? (boolean force)})))]
-    (table [:source :symbol :interval :status :windows :fetched :loaded :dead-lettered] results)
+  (let [results (ingest-q/submit! sys {:source source :symbols symbols :interval interval
+                                       :start start :end end :force force}
+                                  {:wait-ms (* 24 60 60 1000)})]
+    (table [:id :source :symbol :interval :status :fetched :loaded :dead_lettered :error] results)
     (if (some #(= "failed" (:status %)) results) 1 0)))
 
 (defn- dlq [sys [sub & ids] {:keys [all source]}]
@@ -156,6 +163,40 @@ Run `platform <command> --help` for options.")
     (when-let [{:keys [trials psr dsr]} selection]
       (println (format "selection: %d variant(s) tried on this data; P(Sharpe>0)=%.2f, deflated=%.2f"
                        trials (double (or psr 0)) (double (or dsr 0)))))))
+
+(defn- parse-series [s]
+  (let [[source interval symbol] (some-> s (str/split #"/" 3))]
+    (when-not (and source interval symbol)
+      (throw (ex-info (str "write a series as SOURCE/INTERVAL/SYMBOL, e.g. yahoo/1d/SPY; got " (pr-str s))
+                      {:usage true})))
+    {:source source :interval interval :symbol symbol}))
+
+(defn- refresh-cmd [sys [sub arg] {:keys [all]}]
+  (let [show (fn []
+               (let [{:keys [enabled series]} (refresh/status sys)]
+                 (println (str "scheduled refresh: " (if enabled "on" "off")
+                               " (runs inside `platform serve`); exchange bars fetched "
+                               (or (:delay_minutes (refresh/settings sys)) 30) " min after the close"))
+                 (table [:source :interval :symbol :market_label :last_ts :stale :paused :last_status
+                         :failures :next_at]
+                        series)))]
+    (case (or sub "status")
+      "status" (do (show) 0)
+      "now" (let [runs (refresh/refresh! sys {:all? all :wait-ms (* 24 60 60 1000)})]
+              (if (empty? runs)
+                (println "nothing due (use --all to refresh every series)")
+                (table [:source :interval :symbol :status :fetched :loaded :error] runs))
+              (if (some #(= "failed" (:status %)) runs) 1 0))
+      "on" (do (refresh/set-enabled! sys true) (show) 0)
+      "off" (do (refresh/set-enabled! sys false) (show) 0)
+      "delay" (do (refresh/set-delay! sys (when-not (= "default" arg)
+                                            (or (some-> arg parse-long)
+                                                (throw (ex-info "usage: refresh delay MINUTES|default"
+                                                                {:usage true})))))
+                  (show) 0)
+      "pause" (do (refresh/set-paused! sys (parse-series arg) true) (show) 0)
+      "resume" (do (refresh/set-paused! sys (parse-series arg) false) (show) 0)
+      (throw (ex-info (str "unknown refresh subcommand " sub) {:usage true})))))
 
 (defn- universe-cmd [sys [sub uname file] {:keys [description]}]
   (case (or sub "list")
@@ -396,15 +437,17 @@ Run `platform <command> --help` for options.")
             (let [sys (system/open)]
               (case cmd
                 "ingest" (ingest sys arguments options)
-                "serve" (do (api/start! sys (assoc options :join? true)) 0)
+                "serve" (do (api/start! sys (assoc options :join? true :refresh? (not (:no-refresh options)))) 0)
+                "refresh" (refresh-cmd sys arguments options)
                 "mcp" (binding [*out* *err*] (mcp-stdio sys))
                 "universe" (universe-cmd sys arguments options)
                 "series" (do (table [:source :symbol :interval :first_ts :last_ts :rows :updated_at]
                                     (catalog/all-series (:catalog sys))) 0)
                 "strategies" (strategies sys)
                 "backtests" (show-backtests sys arguments options)
-                "ingest-runs" (do (table [:id :source :symbol :interval :status :fetched :loaded :dead_lettered :started_at]
-                                  (catalog/runs (:catalog sys) options)) 0)
+                "ingest-runs" (do (table [:id :source :symbol :interval :status :trigger :fetched :loaded
+                                          :dead_lettered :started_at]
+                                         (ingest-q/list-runs sys options)) 0)
                 "dlq" (dlq sys arguments options)
                 "backtest" (backtest sys arguments options)
                 "sweep" (sweep sys arguments options)

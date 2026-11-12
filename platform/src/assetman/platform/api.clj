@@ -7,8 +7,11 @@
   (:require [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
+            [assetman.platform.ingest :as ingest]
+            [assetman.platform.jobs :as jobs]
             [assetman.platform.lockbox :as lockbox]
             [assetman.platform.mcp :as mcp]
+            [assetman.platform.refresh :as refresh]
             [assetman.platform.schemas :refer [BacktestRequest IngestRequest LockboxRequest RunFilters SweepRequest
                                                UniverseRequest WalkForwardRequest]]
             [assetman.platform.sweeps :as sweeps]
@@ -207,20 +210,61 @@
             :handler (fn [_] (ok (catalog/all-series catalog)))}}]
 
     ["/ingest"
-     {:post {:summary "Fetch and store bars (incremental)"
+     {:post {:summary "Fetch and store bars (incremental), in the background"
+             :description (str "Queues one ingest per symbol on the ingest worker and returns the runs: 202 "
+                               "while any is queued/running (poll /api/ingest/runs/{id}), 200 when all "
+                               "finished within `wait` seconds.")
              :tags #{"data"}
-             :parameters {:body IngestRequest}
-             :handler (fn [{{{:keys [symbols force] :as b} :body} :parameters}]
-                        (ok (mapv #(etl/ingest! sys (-> (select-keys b [:source :interval :start :end])
-                                                        (update :interval (fnil identity "1d"))
-                                                        (assoc :symbol % :force? (boolean force))))
-                                  symbols)))}}]
+             :parameters {:body (conj IngestRequest Wait)}
+             :handler (fn [{{{:keys [wait] :as b} :body} :parameters}]
+                        (let [runs (ingest/submit! sys b {:wait-ms (* 1000 (or wait 0))})]
+                          {:status (if (some (comp jobs/pending? :status) runs) 202 200)
+                           :body runs}))}}]
 
     ["/ingest/runs"
-     {:get {:summary "Recent ingest runs"
+     {:get {:summary "Ingest runs, newest first (queued, running, finished, interrupted)"
             :tags #{"data"}
-            :parameters {:query [:map [:limit {:optional true} [:int {:min 1 :max 500}]]]}
-            :handler (fn [{{q :query} :parameters}] (ok (catalog/runs catalog q)))}}]
+            :parameters {:query [:map
+                                 [:limit {:optional true} [:int {:min 1 :max 500}]]
+                                 [:active {:optional true :description "only queued/running"} :boolean]]}
+            :handler (fn [{{{:keys [active] :as q} :query} :parameters}]
+                       (ok (ingest/list-runs sys (assoc q :active? active))))}}]
+
+    ["/ingest/runs/:id"
+     {:get {:summary "One ingest run"
+            :tags #{"data"}
+            :parameters {:path [:map [:id :int]]}
+            :handler (fn [{{{:keys [id]} :path} :parameters}]
+                       (if-let [r (ingest/get-run sys id)]
+                         (ok r)
+                         {:status 404 :body {:error (str "no ingest run " id)}}))}}]
+
+    ["/refresh"
+     {:get {:summary "Scheduled refresh: settings and every stored series' state (stale, due, next attempt)"
+            :tags #{"data"}
+            :handler (fn [_] (ok (refresh/status sys)))}
+      :put {:summary "Turn the scheduled refresh on or off; set the exchanges' publish delay"
+            :description "delay_minutes: wait after a session closes before fetching (default 30; null resets)."
+            :tags #{"data"}
+            :parameters {:body [:map
+                                [:enabled {:optional true} :boolean]
+                                [:delay_minutes {:optional true} [:maybe [:int {:min 0 :max 1440}]]]]}
+            :handler (fn [{{b :body} :parameters}]
+                       (when (contains? b :enabled) (refresh/set-enabled! sys (:enabled b)))
+                       (when (contains? b :delay_minutes) (refresh/set-delay! sys (:delay_minutes b)))
+                       (ok (refresh/settings sys)))}
+      :post {:summary "Refresh now: queue due series (or all with all=true)"
+             :tags #{"data"}
+             :parameters {:body [:map [:all {:optional true} :boolean] Wait]}
+             :handler (fn [{{{:keys [all wait]} :body} :parameters}]
+                        (ok (refresh/refresh! sys {:all? all :wait-ms (* 1000 (or wait 0))})))}}]
+
+    ["/refresh/paused"
+     {:put {:summary "Pause or resume the scheduled refresh of one series"
+            :tags #{"data"}
+            :parameters {:body [:map [:source :string] [:symbol :string] [:interval :string] [:paused :boolean]]}
+            :handler (fn [{{{:keys [paused] :as b} :body} :parameters}]
+                       (ok (refresh/set-paused! sys b paused)))}}]
 
     ["/dead-letters"
      {:get {:summary "Dead-letter queue (unresolved unless all=true)"
@@ -305,9 +349,13 @@
                               :body "{\"error\":\"not found\"}"})})))))
 
 (defn start!
-  "Start Jetty. Returns the server (call .stop on it)."
-  [sys {:keys [port host join?] :or {port 8080 host "127.0.0.1" join? false}}]
+  "Start Jetty and (unless `refresh?` is false) the scheduled data refresh.
+  Returns the server (call .stop on it)."
+  [sys {:keys [port host join? refresh?] :or {port 8080 host "127.0.0.1" join? false refresh? true}}]
   (log/info "warming up engine…")
   (backtests/strategies sys)
+  (when refresh?
+    (log/info "scheduled data refresh on (checks every minute; turn off on the Data page or with --no-refresh)")
+    (refresh/start! sys))
   (log/info (str "assetman on http://" host ":" port "  (UI: /  API docs: /api-docs  MCP: /mcp)"))
   (jetty/run-jetty (handler sys) {:port port :host host :join? join?}))

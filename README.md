@@ -238,7 +238,31 @@ Source (per feed)                 etl.clj                              data/
   so partial bars get completed. `--start` earlier than what's stored backfills the head.
   `--force` re-fetches everything.
 - **Storage:** writes merge into year files through DuckDB and replace them atomically.
-  The newest ingest of a timestamp wins.
+  The newest ingest of a timestamp wins. A lock file per series (`data/locks/`) keeps a
+  CLI ingest and the server from overwriting each other's writes.
+- **Background ingest:** ingests run one at a time on their own worker. Each is recorded
+  right away as an ingest run (`queued` → `running` → `ok`/`partial`/`failed`, or
+  `interrupted` if its process died), and an identical request already in flight is
+  shared. The ingest form, `POST /api/ingest` (`wait` to block), MCP `ingest`, the CLI and
+  backtests auto-ingesting a missing series all go through this queue.
+- **Scheduled refresh:** while `platform serve` runs, a check every minute queues each
+  stored series once a new bar has closed *by its market's hours*. Bars stay in UTC; only
+  the schedule is local. The hours come from the feed: Yahoo's chart metadata gives each
+  listing's exchange timezone and regular session (stored with the series at ingest; until
+  then a guess from the ticker suffix, `.T` Tokyo, `.L` London, … or US), and Binance is
+  24/7 UTC. Then a short publish delay (30 min for exchanges, adjustable with
+  `platform refresh delay N` or `PUT /api/refresh {"delay_minutes": N}`; 2 min for 24/7). So US daily bars refresh at 16:30 New York time
+  (DST included), Tokyo's at 16:00 JST, and crypto just after each UTC boundary. A partial
+  bar stored mid-session is completed after the close. Only fetches up to the present
+  count, so a backfill with an explicit end doesn't mark a series current. After a
+  failure, a series waits the bar interval (clamped to 15 min – 6 h), doubling per
+  consecutive failure up to a day. Holidays aren't modelled (the fetch finds nothing new);
+  sessions are assumed Mon–Fri.
+- **Controls:** turn the refresh off or pause single series on the Data page, `PUT
+  /api/refresh`, `PUT /api/refresh/paused`, or `platform refresh off|pause yahoo/1d/SPY`;
+  `serve --no-refresh` skips it for one process. Without a server, run `platform refresh
+  now` from cron (`--all` for every series). With a lockbox, refreshed bars land in the
+  holdout, so research runs keep their ids and cached results.
 - **Dead-letter queue:** fetch failures (after retries) store the request. Parse and
   validation failures store the raw record. `dlq retry` replays them through the
   current code, so you can fix a serializer and then replay.
@@ -273,7 +297,7 @@ the HTTP API and the MCP server all share it.
 | `/runs/:id` | results: metrics, equity vs buy & hold, stats, trades, holdout, "Edit & re-run" |
 | `/sweeps`   | parameter sweeps; each has a heatmap, ranked cells and the best cell's deflated Sharpe |
 | `/walk-forwards` | walk-forward analyses: folds, picks, stitched out-of-sample equity |
-| `/data`     | stored series, ingest form, universes, lockbox, dead letters            |
+| `/data`     | ingest form and jobs, stored series with refresh state, universes, lockbox, dead letters |
 | `/api/...`  | JSON API (below); interactive docs at `/api-docs`, spec at `/openapi.json` |
 | `/mcp`      | MCP over HTTP (Streamable HTTP, stateless, JSON responses)              |
 
@@ -298,8 +322,10 @@ localhost and refuses state-changing requests from other web origins (CSRF / DNS
 | GET    | `/api/universes`          | point-in-time universes                                |
 | GET/PUT/DELETE | `/api/universes/{name}` | one universe (members with from/to dates)      |
 | GET    | `/api/series`             | stored data coverage                                   |
-| POST   | `/api/ingest`             | ingest symbols                                         |
-| GET    | `/api/ingest/runs`        | ingest history                                         |
+| POST   | `/api/ingest`             | queue ingests; 202 while running, `wait` (s) to block  |
+| GET    | `/api/ingest/runs`, `/api/ingest/runs/{id}` | ingest runs (`?active=true` for queued/running) |
+| GET/PUT/POST | `/api/refresh`      | scheduled refresh: state of every series; `{"enabled", "delay_minutes"}`; refresh now (`all?`) |
+| PUT    | `/api/refresh/paused`     | pause/resume one series                                |
 | GET    | `/api/dead-letters`       | DLQ                                                    |
 | POST   | `/api/dead-letters/retry` | replay DLQ                                             |
 
@@ -312,7 +338,8 @@ curl -s localhost:8080/api/backtests -H 'Content-Type: application/json' \
 
 Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and thinned equity),
 `list_backtests`, `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
-`get_universe`, `set_universe`, `list_series`, `ingest`, `list_dead_letters`,
+`get_universe`, `set_universe`, `list_series` (with refresh state), `ingest`, `refresh_data`,
+`list_dead_letters`,
 `retry_dead_letters`. Run results include the bias, selection and holdout reports. The
 server's instructions tell agents to evaluate on the holdout once, at the end.
 Same services as the API, so runs started by an agent show up in the web UI and vice versa.
@@ -346,7 +373,7 @@ mise run sync
 | `mise run test`        | pytest + Clojure tests (offline, synthetic data)     |
 | `mise run lint`        | ruff + clj-kondo                                     |
 | `mise run py:fmt`      | ruff auto-fix + format                               |
-| `mise run platform`    | Clojure CLI: serve, mcp, ingest, dlq, backtest(s), sweep(s), walkforward(s), lockbox, … |
+| `mise run platform`    | Clojure CLI: serve, mcp, ingest, refresh, dlq, backtest(s), sweep(s), walkforward(s), lockbox, … |
 | `mise run py:backtest` | Python CLI, incl. multi-symbol, `--sweep` and `--plot` |
 | `mise run clj:repl`    | nREPL with CIDER middleware (`dev/user.clj`)         |
 | `mise run lab`         | JupyterLab in `notebooks/`                           |

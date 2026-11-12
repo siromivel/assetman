@@ -46,6 +46,21 @@
 (defonce ^:private locks (ConcurrentHashMap.))
 (defn- lock-for [^File dir] (.computeIfAbsent locks (.getCanonicalPath dir) (fn [_] (Object.))))
 
+(defn- with-file-lock
+  "Run f holding an OS lock on <data-dir>/locks/<source>/<interval>/<symbol>.lock,
+  so writers in other processes (a CLI ingest while the server refreshes) don't
+  overwrite each other's year files. Callers also hold the in-process lock: one
+  JVM can't take the same file lock twice."
+  [data-dir {:keys [source interval symbol]} f]
+  (let [lock-file (io/file data-dir "locks" source interval (str (encode-segment symbol) ".lock"))]
+    (.mkdirs (.getParentFile lock-file))
+    (with-open [ch (java.nio.channels.FileChannel/open
+                    (.toPath lock-file)
+                    (into-array java.nio.file.OpenOption [java.nio.file.StandardOpenOption/CREATE
+                                                          java.nio.file.StandardOpenOption/WRITE]))]
+      (let [l (.lock ch)]
+        (try (f) (finally (.release l)))))))
+
 (defn write-bars!
   "Merge `bars` into the series' year files. Returns number of input bars."
   [data-dir {:keys [source symbol interval] :as series} bars]
@@ -58,7 +73,7 @@
       (.mkdirs dir)
       (.mkdirs tmp-dir)
       (locking lock
-        (try
+        (with-file-lock data-dir series (fn [] (try
           (write-csv! csv bars)
           (with-open [con (jdbc/get-connection "jdbc:duckdb:")]
             (jdbc/execute! con [(str "CREATE TEMP TABLE new_bars AS SELECT "
@@ -83,7 +98,7 @@
                                          " (FORMAT parquet, COMPRESSION zstd)")])
                 (Files/move (.toPath tmp) (.toPath target)
                             (into-array [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING])))))
-          (finally (.delete csv))))
+          (finally (.delete csv))))))
       (count bars))))
 
 (defn- parquet-files [data-dir series]

@@ -2,7 +2,9 @@
   "Yahoo Finance chart API: equities, ETFs, indices, FX, some crypto (e.g. BTC-USD)."
   (:require [assetman.platform.bars :as bars]
             [assetman.platform.http :as http]
-            [assetman.platform.source :as source])
+            [assetman.platform.market :as market]
+            [assetman.platform.source :as source]
+            [clojure.string :as str])
   (:import (java.net URLEncoder)
            (java.time DayOfWeek Duration Instant LocalDate ZoneId)
            (java.time.temporal TemporalAdjusters)))
@@ -31,7 +33,52 @@
                     {:retryable? false :error err})))
   payload)
 
+(def ^:private suffix-markets
+  "Regular sessions by ticker suffix, used until a fetch reports the exchange's own."
+  {".T" {:tz "Asia/Tokyo" :open "09:00" :close "15:30"}
+   ".L" {:tz "Europe/London" :open "08:00" :close "16:30"}
+   ".HK" {:tz "Asia/Hong_Kong" :open "09:30" :close "16:00"}
+   ".TO" {:tz "America/Toronto" :open "09:30" :close "16:00"}
+   ".DE" {:tz "Europe/Berlin" :open "09:00" :close "17:30"}
+   ".F" {:tz "Europe/Berlin" :open "08:00" :close "22:00"}
+   ".PA" {:tz "Europe/Paris" :open "09:00" :close "17:30"}
+   ".AS" {:tz "Europe/Amsterdam" :open "09:00" :close "17:30"}
+   ".MI" {:tz "Europe/Rome" :open "09:00" :close "17:30"}
+   ".MC" {:tz "Europe/Madrid" :open "09:00" :close "17:30"}
+   ".SW" {:tz "Europe/Zurich" :open "09:00" :close "17:30"}
+   ".AX" {:tz "Australia/Sydney" :open "10:00" :close "16:00"}
+   ".SS" {:tz "Asia/Shanghai" :open "09:30" :close "15:00"}
+   ".SZ" {:tz "Asia/Shanghai" :open "09:30" :close "15:00"}
+   ".KS" {:tz "Asia/Seoul" :open "09:00" :close "15:30"}
+   ".NS" {:tz "Asia/Kolkata" :open "09:15" :close "15:30"}
+   ".BO" {:tz "Asia/Kolkata" :open "09:15" :close "15:30"}})
+
+(defn- guess-market [^String symbol]
+  (cond
+    (re-find #"-USD[TC]?$" symbol) market/always-open          ; BTC-USD
+    (str/ends-with? symbol "=X") market/always-open            ; FX: 24/5
+    :else (or (some (fn [[sfx m]] (when (str/ends-with? symbol sfx) m)) suffix-markets)
+              market/us-equities)))
+
+(defn- hhmm [epoch tz]
+  (let [t (.toLocalTime (.atZone (Instant/ofEpochSecond (long epoch)) (ZoneId/of tz)))]
+    (format "%02d:%02d" (.getHour t) (.getMinute t))))
+
+(defn- market-from-meta
+  "The exchange's timezone and today's regular session, from the chart metadata."
+  [payload]
+  (let [meta (get-in payload ["chart" "result" 0 "meta"])
+        tz (get meta "exchangeTimezoneName")
+        {:strs [start end]} (get-in meta ["currentTradingPeriod" "regular"])]
+    (cond
+      (#{"CRYPTOCURRENCY" "CURRENCY"} (get meta "instrumentType")) market/always-open
+      (and tz start end) {:tz tz :open (hhmm start tz) :close (hhmm end tz)})))
+
 (defrecord Yahoo []
+  source/MarketHours
+  (market [_ symbol payload]
+    (or (some-> payload market-from-meta) (guess-market symbol)))
+
   source/Source
   (source-id [_] "yahoo")
   (supported-intervals [_] (set (keys api-interval)))
