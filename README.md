@@ -85,7 +85,7 @@ The framework enforces these protections itself, so individual strategies can't 
 | Bias | Protection |
 | ---- | ---------- |
 | Lookahead | Every run re-evaluates the strategy on data cut off at 4 points and refuses the result if any earlier decision changes, so `shift(-1)`, centred windows and full-sample normalization are caught. Fills happen at the next bar's open. Higher intervals are visible only after their bars close. Bars still forming (today, this week) are excluded. |
-| Warmup | `warmup()` bars before the start are loaded. The run's id fingerprints exactly the bars read, warmup included. Insufficient history is flagged. |
+| Warmup | `warmup()` bars before the start are loaded, plus a **settle period** (about a year of bars, at most 5,000) so stateful strategies (held from an entry until an exit, like crossovers or RSI bands) start in the position they'd really be in rather than flat. Each run checks whether its decisions depend on history before the declared warmup and whether half the settle period already gives the same answer; if not, it's flagged. The run's id fingerprints exactly the bars read. Insufficient history is flagged. |
 | Survivorship | Each asset trades only on its own bars; there is no inner join that silently drops dates. An asset whose data ends early is sold at its last close. **Point-in-time universes** (`universe` instead of `symbols`) only hold a ticker while it was a member. Tickers with no data fail the run unless `missing_data=exclude`, and exclusions are reported. Hand-picked ticker lists carry a survivorship note. |
 | Selection (data snooping) | Each result reports the variants of the same strategy tried on the same tickers and data (from the registry), plus the **probabilistic** and **deflated Sharpe ratio** (Bailey & López de Prado), which account for return skew, fat tails, sample length and the number of variants tried. Every cell of a [sweep](#sweeps-and-the-lockbox) counts. |
 | Overfitting to the sample | A **lockbox** reserves the most recent data as a holdout that research runs can't read. A chosen configuration is evaluated on it once; every evaluation is recorded and numbered, because only the first is a clean out-of-sample test. |
@@ -128,6 +128,32 @@ of shifting the boundary:
   existed are flagged as having read it and can't be evaluated; re-run them first.
 - Synthetic-data (`offline`) runs are exempt. Agents can read the lockbox and evaluate on
   it, but can't move it: MCP has no tool for that.
+
+### Walk-forward
+
+A sweep picks the best params with hindsight. Walk-forward asks whether *re-tuning* would
+have worked: the research period is cut into test windows, each with a train window right
+before it (rolling, or `--anchored` from the start). Per fold, the grid is swept on the
+train window, the best cell (by `--select-by`, default Sharpe) is run on the test window,
+and the test windows are stitched into one out-of-sample equity curve.
+
+```sh
+mise run platform -- walkforward ma_crossover SPY --start 2005-01-01 \
+  -g fast=10:50:10 -g slow=50:200:50 --train 5y --test 1y
+```
+
+- The result shows out-of-sample return and Sharpe, the mean in-sample Sharpe of the picks
+  and how much of it survived, every fold's pick (stable picks are a good sign), and a
+  deflated Sharpe over the walk-forwards tried on the same data.
+- The last fold has no test window: it trains on the most recent data, and its pick is the
+  configuration you'd trade now and the one to evaluate on the lockbox.
+- Each train window is an ordinary sweep (linked, with its heatmap) and each test window an
+  ordinary backtest marked `walk_forward`. Test runs don't count as variants tried, since
+  nothing was chosen on their data.
+- It runs in the background. Submitting the same request again resumes an interrupted
+  analysis, since finished runs are reused. At most 40 folds and 5,000 backtests.
+- Web: fill in train/test under "Parameter sweep" on the backtest form. API:
+  `POST /api/walk-forwards`. MCP: `run_walk_forward`, `get_walk_forward`.
 
 ### Universes
 
@@ -246,6 +272,7 @@ the HTTP API and the MCP server all share it.
 | `/runs`     | past runs (deduplicated), filterable; each links to its results         |
 | `/runs/:id` | results: metrics, equity vs buy & hold, stats, trades, holdout, "Edit & re-run" |
 | `/sweeps`   | parameter sweeps; each has a heatmap, ranked cells and the best cell's deflated Sharpe |
+| `/walk-forwards` | walk-forward analyses: folds, picks, stitched out-of-sample equity |
 | `/data`     | stored series, ingest form, universes, lockbox, dead letters            |
 | `/api/...`  | JSON API (below); interactive docs at `/api-docs`, spec at `/openapi.json` |
 | `/mcp`      | MCP over HTTP (Streamable HTTP, stateless, JSON responses)              |
@@ -265,6 +292,8 @@ localhost and refuses state-changing requests from other web origins (CSRF / DNS
 | POST   | `/api/backtests/{id}/holdout` | evaluate a research run on the lockbox (recorded)  |
 | POST   | `/api/sweeps`             | run a grid (`grid: {"fast": [5, 10], ...}`); `wait` to block |
 | GET    | `/api/sweeps`, `/api/sweeps/{id}` | sweeps; one with every cell and the best       |
+| POST   | `/api/walk-forwards`      | walk-forward (sweep request + `train`, `test`, `anchored?`, `select_by?`) |
+| GET    | `/api/walk-forwards`, `/api/walk-forwards/{id}` | analyses; one with folds and out-of-sample metrics (`?points=N`) |
 | GET/PUT/DELETE | `/api/lockbox`    | the holdout start (`{"start": "2024-01-01", "force"?}`) and evaluation count |
 | GET    | `/api/universes`          | point-in-time universes                                |
 | GET/PUT/DELETE | `/api/universes/{name}` | one universe (members with from/to dates)      |
@@ -282,7 +311,7 @@ curl -s localhost:8080/api/backtests -H 'Content-Type: application/json' \
 ### MCP
 
 Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and thinned equity),
-`list_backtests`, `run_sweep`, `get_sweep`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
+`list_backtests`, `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
 `get_universe`, `set_universe`, `list_series`, `ingest`, `list_dead_letters`,
 `retry_dead_letters`. Run results include the bias, selection and holdout reports. The
 server's instructions tell agents to evaluate on the holdout once, at the end.
@@ -317,7 +346,7 @@ mise run sync
 | `mise run test`        | pytest + Clojure tests (offline, synthetic data)     |
 | `mise run lint`        | ruff + clj-kondo                                     |
 | `mise run py:fmt`      | ruff auto-fix + format                               |
-| `mise run platform`    | Clojure CLI: serve, mcp, ingest, dlq, backtest(s), sweep(s), lockbox, … |
+| `mise run platform`    | Clojure CLI: serve, mcp, ingest, dlq, backtest(s), sweep(s), walkforward(s), lockbox, … |
 | `mise run py:backtest` | Python CLI, incl. multi-symbol, `--sweep` and `--plot` |
 | `mise run clj:repl`    | nREPL with CIDER middleware (`dev/user.clj`)         |
 | `mise run lab`         | JupyterLab in `notebooks/`                           |

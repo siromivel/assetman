@@ -5,6 +5,7 @@
     /runs          past runs (deduplicated registry), filterable
     /runs/:id      results: metrics, equity vs buy & hold, stats, trades, holdout
     /sweeps        parameter sweeps; /sweeps/:id heatmap + ranked cells
+    /walk-forwards walk-forward analyses; /walk-forwards/:id folds + out-of-sample equity
     /data          stored series, ingest form, universes, lockbox, dead letters
 
   JavaScript is progressive enhancement only (/static/app.js: param fieldset
@@ -17,6 +18,7 @@
             [assetman.platform.source :as source]
             [assetman.platform.sweeps :as sweeps]
             [assetman.platform.universes :as universes]
+            [assetman.platform.walkforward :as walkforward]
             [clojure.set]
             [clojure.string :as str]
             [hiccup2.core :as h]
@@ -113,6 +115,7 @@
      [:a.brand {:href "/"} "assetman"]
      [:nav
       (for [[k href label] [[:new "/" "New backtest"] [:runs "/runs" "Runs"] [:sweeps "/sweeps" "Sweeps"]
+                            [:walk-forwards "/walk-forwards" "Walk-forward"]
                             [:data "/data" "Data"]
                             [:api "/api-docs" "API"]]]
         [:a {:href href :class (when (= k active) "active")} label])]]
@@ -254,7 +257,29 @@
                [:span.hint "One param per line as name=values: a list (5,10,20) or an inclusive range "
                 "(lo:hi:step). Every combination is one backtest, at most " sweeps/max-cells
                 "; sweeping one or two params draws a heatmap. Each combination counts as a variant "
-                "tried, which lowers the deflated Sharpe."]]]
+                "tried, which lowers the deflated Sharpe."]]
+              [:div.row.wf-row
+               [:label.field {:for "f-train"}
+                [:span.label "Walk-forward: train"]
+                [:input {:type "text" :name "train" :id "f-train" :value (get values "train") :placeholder "3y"
+                         :size 6 :spellcheck "false"}]]
+               [:label.field {:for "f-test"}
+                [:span.label "test"]
+                [:input {:type "text" :name "test" :id "f-test" :value (get values "test") :placeholder "1y"
+                         :size 6 :spellcheck "false"}]]
+               [:label.field {:for "f-select"}
+                [:span.label "pick by"]
+                [:select {:name "select_by" :id "f-select"}
+                 (for [[v label] [["sharpe" "Sharpe"] ["sortino" "Sortino"] ["total_return_pct" "Total return"]]]
+                   [:option {:value v :selected (= v (get values "select_by" "sharpe"))} label])]]
+               [:div.field
+                [:span.label "Train window"]
+                [:label.radio {:for "f-anchored"}
+                 [:input {:type "checkbox" :name "anchored" :id "f-anchored" :checked (= "on" (get values "anchored"))}]
+                 " anchored (from the start)"]]
+               [:span.hint.grow "Optional. With train and test set (3y, 18m, 26w, 90d), the sweep is re-run on "
+                "each train window and its best cell traded on the next test window, giving an "
+                "out-of-sample result."]]]
              [:div.actions
               [:button {:type "submit"} "Run backtest"]
               [:span.hint "Missing market data is downloaded on first use. Identical runs return the stored result."]]])))
@@ -328,8 +353,17 @@
         (do (when (< 1 (count reqs))
               (throw (ex-info "a sweep runs one portfolio; choose “One portfolio” or a single ticker"
                               {:type :bad-request})))
-            (redirect (str "/sweeps/" (:id (sweeps/submit! sys (assoc (first reqs) :grid (sweeps/parse-grid grid))
-                                                             {:wait-ms 0})))))
+            (if (str/blank? (get form-params "train"))
+              (redirect (str "/sweeps/" (:id (sweeps/submit! sys (assoc (first reqs) :grid (sweeps/parse-grid grid))
+                                                               {:wait-ms 0}))))
+              (redirect (str "/walk-forwards/"
+                             (:id (walkforward/submit! sys (assoc (first reqs)
+                                                                  :grid (sweeps/parse-grid grid)
+                                                                  :train (get form-params "train")
+                                                                  :test (get form-params "test")
+                                                                  :anchored (= "on" (get form-params "anchored"))
+                                                                  :select_by (get form-params "select_by"))
+                                                       {}))))))
         (submit-runs sys reqs)))
     (catch clojure.lang.ExceptionInfo e
       (if (= :bad-request (:type (ex-data e)))
@@ -345,7 +379,8 @@
                (if-let [u (:universe spec)]
                  (str "universe " u " (" (count (:symbols spec)) ")")
                  (tickers-label spec))]]
-   [:td strategy (when (:holdout spec) [:span.tag "holdout"])]
+   [:td strategy (when (:holdout spec) [:span.tag "holdout"])
+    (when (:walk_forward spec) [:span.tag {:title "a walk-forward test window"} "walk-forward"])]
    [:td.muted (str source " · " interval)]
    [:td.muted (range-label spec)]
    [:td.muted.small (params-label (:params spec))
@@ -448,7 +483,7 @@
                  "earlier evaluations saw this data; choosing between them makes the holdout partly in-sample"))
     nil))
 
-(defn- bias-panel [{:keys [lookahead warmup coverage survivorship]} selection holdout spec]
+(defn- bias-panel [{:keys [lookahead warmup coverage survivorship settle]} selection holdout spec]
   (let [short (filter :short warmup)
         early (filter :ends_early coverage)
         excluded (:excluded_missing_data survivorship)
@@ -459,8 +494,18 @@
       (check-row (:passed lookahead) "No lookahead"
                  (str "every past decision was unchanged when later bars were removed ("
                       (count (:checkpoints lookahead)) " checkpoints)"))
-      (if (empty? short)
+      (cond
+        (and (empty? short) (:path_dependent settle) (not (:settled settle)))
+        (check-row false "State may not have settled"
+                   "positions at the start depend on history before the warmup, and the extra history "
+                   "loaded didn't pin them down; start later in the data")
+        (and (empty? short) (:path_dependent settle))
+        (check-row true "Warmup satisfied"
+                   (str "a stateful strategy: positions at the start depend on earlier history, so "
+                        (some-> (first warmup) :settle) " extra bars were loaded to settle them"))
+        (empty? short)
         (check-row true "Warmup satisfied" "indicators had their full history before the first bar")
+        :else
         (apply check-row false "Warmup short"
                (interpose ", " (for [{:keys [ticker series available needed]} short]
                                  (str ticker " " series ": " available " of " needed " bars")))))
@@ -628,7 +673,8 @@
       (layout {:title (str strategy " · " heading) :active :runs
                :refresh (when pending? 2)}
               [:div.title-row
-               [:h1 heading " " [:span.muted "· " strategy] (when (:holdout spec) [:span.tag "holdout"])]
+               [:h1 heading " " [:span.muted "· " strategy] (when (:holdout spec) [:span.tag "holdout"])
+                (when (:walk_forward spec) [:span.tag "walk-forward test"])]
                (status-badge status)]
               [:p.subtitle (str/join " · " (remove nil? [(when (and (not universe) (< 1 (count symbols)))
                                                             (tickers-label spec))
@@ -882,6 +928,159 @@
                                [:h1 "Sweep not found"]
                                [:p "No sweep with id " [:code id] ". " [:a {:href "/sweeps"} "All sweeps"]]))))
 
+;; ── walk-forward ────────────────────────────────────────────────────────────
+
+(defn- wf-title [{:keys [spec]}]
+  (str (:strategy spec) " · " (or (some->> (:universe spec) (str "universe ")) (str/join ", " (:symbols spec)))))
+
+(defn- wf-config-label [{:keys [config]}]
+  (str "train " (:train config) (when (:anchored config) " anchored") " · test " (:test config)
+       " · pick by " (:select_by config)))
+
+(defn- wf-rerun-href [common {:keys [spec config]}]
+  (str (rerun-href common (assoc spec :start (:start config) :end (:end config))) "&"
+       (query-string {:grid (str/join "\n" (for [{:keys [param values]} (:grid config)]
+                                            (str param "=" (str/join "," (map fmt-compact values)))))
+                      :train (:train config) :test (:test config) :select_by (:select_by config)
+                      :anchored (when (:anchored config) "on")})))
+
+(defn- walk-forwards-page [sys]
+  (let [rs (walkforward/list-walk-forwards sys {:limit 100})]
+    (layout {:title "Walk-forward" :active :walk-forwards :refresh (when (some #(= "running" (:status %)) rs) 3)}
+            [:h1 "Walk-forward"]
+            [:p.hint "Re-tune on each train window, trade the next window with the pick: an out-of-sample "
+             "estimate of what tuning this strategy would have earned. Start one from the "
+             [:a {:href "/"} "backtest form"] " (Parameter sweep → Walk-forward)."]
+            (if (empty? rs)
+              [:p.empty "No walk-forward analyses yet."]
+              [:div.table-wrap
+               [:table
+                [:thead [:tr [:th "Status"] [:th "Analysis"] [:th "Data"] [:th "Windows"] [:th "Range"]
+                         [:th.num "OOS return"] [:th.num "Buy & hold"] [:th.num "OOS Sharpe"] [:th "Last requested"]]]
+                [:tbody
+                 (for [{:keys [id status config metrics spec last_requested_at] :as r} rs]
+                   [:tr
+                    [:td [:a {:href (str "/walk-forwards/" id)} (status-badge status)]]
+                    [:td [:a {:href (str "/walk-forwards/" id)} (wf-title r)]]
+                    [:td.muted (str (:source spec) " · " (:interval spec))]
+                    [:td.small (wf-config-label r)]
+                    [:td.muted (str (:start config) " → " (:end config))]
+                    [:td.num {:class (signed-class (:total_return_pct metrics))} (fmt-pct (:total_return_pct metrics))]
+                    [:td.num.muted (fmt-pct (:benchmark_return_pct metrics))]
+                    [:td.num (fmt-num (:sharpe metrics))]
+                    [:td.muted.small (fmt-ts last_requested_at)]])]]]))))
+
+(defn- walk-forward-page [sys id]
+  (if-let [{:keys [config folds status error metrics in_sample efficiency selection equity] :as r}
+           (walkforward/get-walk-forward sys id {:max-points 1500})]
+    (let [common (common-param-names (backtests/strategies sys))
+          tested (filter :test folds)
+          current (last folds)
+          picked (count (filter #(= "done" (:test_status %)) tested))
+          pending? (= "running" status)
+          lb (:start (backtests/lockbox sys))
+          ppy (:periods_per_year metrics)
+          {:keys [trials dsr psr expected_max_sharpe]} selection]
+      (layout {:title (str "Walk-forward · " (wf-title r)) :active :walk-forwards :refresh (when pending? 3)}
+              [:div.title-row [:h1 "Walk-forward " [:span.muted "· " (wf-title r)]] (status-badge status)]
+              [:p.subtitle (str/join " · " [(get-in r [:spec :source]) (get-in r [:spec :interval])
+                                            (str (:start config) " → " (:end config)) (wf-config-label r)
+                                            (str "grid " (str/join " × " (for [{:keys [param values]} (:grid config)]
+                                                                           (str param " (" (count values) ")"))))])]
+              [:div.actions
+               [:a.button.secondary {:href (wf-rerun-href common r)} "Edit & re-run"]
+               [:a.button.secondary {:href (str "/api/walk-forwards/" id)} "JSON"]]
+              (case status
+                "running" [:div.card.pending
+                           [:p (str picked " of " (count tested) " test windows done. Each fold sweeps its train "
+                                    "window first. This page refreshes automatically.")]]
+                "interrupted" (error-box (list "The process running this analysis stopped. "
+                                               [:a {:href (wf-rerun-href common r)} "Submit it again"]
+                                               " to resume; finished runs are reused."))
+                "failed" (error-box (str "Walk-forward failed: " error))
+                nil)
+              (when metrics
+                (list
+                 [:div.tiles
+                  (tile "Out-of-sample return" (fmt-pct (:total_return_pct metrics))
+                        (signed-class (:total_return_pct metrics))
+                        (str "buy & hold " (fmt-pct (:benchmark_return_pct metrics))))
+                  (tile "Out-of-sample Sharpe" (fmt-num (:sharpe metrics)) nil
+                        (str "in-sample picks " (fmt-num (:mean_sharpe in_sample))))
+                  (tile "Kept out of sample" (if efficiency (fmt-pct (* 100 efficiency)) "–") nil
+                        "OOS Sharpe ÷ mean in-sample Sharpe")
+                  (tile "Max drawdown" (fmt-pct (:max_drawdown_pct metrics)))
+                  (tile "Trades" (fmt-num (:trades metrics)))
+                  (tile "Folds" (fmt-num (count tested)))]
+                 [:section.card.bias
+                  [:h2 "Bias checks"]
+                  [:ul.checks
+                   (check-row true "Out-of-sample by construction"
+                              "each test window was traded with params picked on data before it")
+                   (when trials
+                     (check-row (and dsr (>= dsr 0.95))
+                                (str trials " walk-forward" (when (> trials 1) "s") " tried on this data")
+                                (str "probability the out-of-sample Sharpe is above zero: " (fmt-pct (some-> psr (* 100)))
+                                     "; after deflating for the analyses tried: " (fmt-pct (some-> dsr (* 100)))
+                                     (dsr-verdict dsr)
+                                     (when (and (> trials 1) expected_max_sharpe ppy)
+                                       (str " (luck alone: ~" (fmt-num (* expected_max_sharpe (Math/sqrt ppy))) ")")))))
+                   (if lb
+                     (check-row true "Holdout untouched" (str "the analysis stops before the lockbox ("
+                                                              (date-part lb) ")"))
+                     (check-row false "No holdout reserved"
+                                "re-tuning the walk-forward settings until it looks good is selection too; "
+                                [:a {:href "/data#lockbox"} "reserve a lockbox"]))]]
+                 [:section.card
+                  [:h2 "Out-of-sample equity"]
+                  [:div#equity-chart.chart {:aria-label "Stitched out-of-sample portfolio value vs buy & hold"}
+                   [:noscript "Enable JavaScript to see the equity chart."]]
+                  (json-script "equity-data" equity)
+                  [:p.hint "The test windows chained end to end: each starts from the previous one's ending value. "
+                   "Positions are re-established at each window's start."]]))
+              (when-let [p (:pick current)]
+                [:section.card
+                 [:h2 "Current pick"]
+                 [:p [:a {:href (str "/runs/" (:run p))} (params-label (:params p))]
+                  [:span.muted (str " — best on " (str/join " → " (:train current)) ", Sharpe "
+                                    (fmt-num (get-in p [:metrics :sharpe])))]]
+                 (let [h (:holdout (backtests/get-run sys (:run p)))]
+                   (case (:period h)
+                     "research" (if (seq (:evaluated h))
+                                  [:p "Evaluated on the holdout: "
+                                   (interpose ", " (for [x (:evaluated h)] [:a {:href (str "/runs/" x)} [:code x]]))]
+                                  (evaluate-form (:run p)))
+                     nil))])
+              [:section
+               [:h2 "Folds"]
+               [:div.table-wrap
+                [:table
+                 [:thead [:tr [:th.num "#"] [:th "Train (sweep)"] [:th "Test"] [:th "Pick"]
+                          [:th.num "In-sample Sharpe"] [:th.num "OOS Sharpe"] [:th.num "OOS return"]
+                          [:th.num "Buy & hold"] [:th "Status"]]]
+                 [:tbody
+                  (for [[i {:keys [train test sweep pick test_run test_metrics test_status sweep_status]}]
+                        (map-indexed vector folds)]
+                    [:tr {:class (when-not test "best-row")}
+                     [:td.num (if test (inc i) "now")]
+                     [:td [:a {:href (str "/sweeps/" sweep)} (str/join " → " train)]]
+                     [:td (if test
+                            (if test_run [:a {:href (str "/runs/" test_run)} (str/join " → " test)] (str/join " → " test))
+                            [:span.muted "current pick"])]
+                     [:td.small (some-> pick :params params-label)]
+                     [:td.num (fmt-num (get-in pick [:metrics :sharpe]))]
+                     [:td.num (fmt-num (:sharpe test_metrics))]
+                     [:td.num {:class (signed-class (:total_return_pct test_metrics))}
+                      (fmt-pct (:total_return_pct test_metrics))]
+                     [:td.num.muted (fmt-pct (:benchmark_return_pct test_metrics))]
+                     [:td (status-badge (or test_status (if (= "running" sweep_status) "running" sweep_status)))]])]]]
+               [:p.hint "Picks that jump around between folds suggest the in-sample optimum is noise. "
+                "Each train window links to its sweep heatmap."]]))
+    (html-response 404 (layout {:title "Not found" :active :walk-forwards}
+                               [:h1 "Walk-forward not found"]
+                               [:p "No analysis with id " [:code id] ". "
+                                [:a {:href "/walk-forwards"} "All walk-forwards"]]))))
+
 ;; ── data ────────────────────────────────────────────────────────────────────
 
 (defn- lockbox-section [sys values]
@@ -1059,6 +1258,11 @@
                                                                      [:p [:a {:href (str "/runs/" id)} "Back to the run"]]))
                                           (throw e)))))}]
    ["/sweeps" {:no-doc true :get (fn [_] (html-response 200 (sweeps-page sys)))}]
+   ["/walk-forwards" {:no-doc true :get (fn [_] (html-response 200 (walk-forwards-page sys)))}]
+   ["/walk-forwards/:id" {:no-doc true
+                          :get (fn [{{:keys [id]} :path-params}]
+                                 (let [r (walk-forward-page sys id)]
+                                   (if (map? r) r (html-response 200 r))))}]
    ["/sweeps/:id" {:no-doc true
                    :get (fn [{{:keys [id]} :path-params :as req}]
                           (let [r (sweep-page sys id req)]

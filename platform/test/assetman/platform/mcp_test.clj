@@ -89,3 +89,12 @@
       (let [r (call-tool sys "evaluate_holdout" {:id (get-in sw [:best :run])})]
         (is (true? (:isError r)))
         (is (str/includes? (get-in r [:content 0 :text]) "no lockbox"))))))
+
+(deftest walk-forward-tools
+  (let [sys (seeded-system)
+        r (:structuredContent (call-tool sys "run_walk_forward" {:strategy "ma_crossover" :symbols ["SPY"]
+                                                                 :grid {:fast [5 10]} :train "10d" :test "5d"}))]
+    (is (= "done" (:status r)))
+    (is (nil? (:equity r)) "equity only on request")
+    (is (= 4 (count (get-in (call-tool sys "get_walk_forward" {:id (:id r) :equity_points 100})
+                            [:structuredContent :equity :values]))))))

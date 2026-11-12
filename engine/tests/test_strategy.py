@@ -6,7 +6,15 @@ import pytest
 from assetman import api
 from assetman.data import DURATION, synthetic_ohlcv
 from assetman.strategies import MACrossover, MomentumRotation
-from assetman.strategy import Data, LookaheadError, Param, Strategy, check_lookahead, evaluate
+from assetman.strategy import (
+    Data,
+    LookaheadError,
+    Param,
+    Strategy,
+    check_lookahead,
+    check_settled,
+    evaluate,
+)
 
 DAY = DURATION["1d"]
 
@@ -128,8 +136,10 @@ def test_plan_loads_warmup_before_start():
     )["series"][0]
     times = synthetic_ohlcv("A").index
     pos = times.get_loc(pd.Timestamp("2021-01-04"))
-    assert p["first"] == times[pos - 30].isoformat()
-    assert (p["warmup_needed"], p["warmup_available"]) == (30, 30)
+    # declared warmup plus a settle period (a year of bars), clipped to the data
+    assert p["first"] == times[max(0, pos - 30 - 365)].isoformat()
+    assert p["settle_needed"] == 365
+    assert (p["warmup_needed"], p["warmup_available"]) == (30, pos)  # all history there is
 
 
 def test_short_warmup_is_reported():
@@ -237,3 +247,61 @@ def test_vol_target_reduces_exposure():
     plain = api.run_backtest(base)
     scaled = api.run_backtest(base | {"params": {"target_vol": 0.05}})
     assert scaled["metrics"]["max_drawdown_pct"] < plain["metrics"]["max_drawdown_pct"]
+
+
+# ── settle check ─────────────────────────────────────────────────────────────
+
+
+class _Latch(Strategy, abstract=True):
+    """Long forever once the close has been above 105: state from all history."""
+
+    def target(self, data):
+        return (data.close > 105).cummax().astype(float)
+
+
+class _Above(Strategy, abstract=True):
+    """Long while the close is above 100: no state beyond the current bar."""
+
+    def target(self, data):
+        return (data.close > 100).astype(float)
+
+
+def _spike_data():
+    idx = pd.date_range("2024-01-01", periods=100, freq="D")
+    close = pd.Series(101.0, index=idx)
+    close.iloc[10] = 110.0  # the only bar above 105
+    bars = pd.DataFrame({"open": close, "high": close, "low": close, "close": close, "volume": 1.0})
+    return Data({"A": bars}, DAY), idx
+
+
+def test_settle_check_finds_state_that_needs_earlier_history():
+    data, idx = _spike_data()
+    run = idx[60:]
+    full = evaluate(_Latch(), data)
+
+    def cuts(i):
+        return {("base", "A"): idx[i]}
+
+    # only the warmup (from bar 50): never sees the spike, so it would start flat
+    assert check_settled(_Latch(), data, full, run, cuts(50), cuts(30)) == {
+        "path_dependent": True,
+        "settled": False,
+    }
+    # half the settle period already reaches the spike: more history changes nothing
+    assert check_settled(_Latch(), data, full, run, cuts(50), cuts(5)) == {
+        "path_dependent": True,
+        "settled": True,
+    }
+    stateless = evaluate(_Above(), data)
+    assert check_settled(_Above(), data, stateless, run, cuts(50), cuts(30)) == {
+        "path_dependent": False,
+        "settled": True,
+    }
+
+
+def test_runs_report_the_settle_check():
+    r = api.run_backtest(
+        {"strategy": "ma_crossover", "symbols": ["A"], "offline": True, "start": "2021-06-01"}
+    )
+    assert set(r["bias"]["settle"]) == {"path_dependent", "settled"}
+    assert r["bias"]["warmup"][0]["settle"] == 365

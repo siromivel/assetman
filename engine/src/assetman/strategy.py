@@ -322,6 +322,22 @@ class Data:
         index = self.index[self.index <= cutoff]
         return Data(bars, self.bar_duration, extra, index=index, member=self.member.loc[index])
 
+    def since(self, cuts: Mapping[tuple[str, str], pd.Timestamp]) -> Data:
+        """Drop history before each series' cut, keyed (alias, ticker) with alias
+        "base" for the base bars. Used by the settle check."""
+
+        def keep(alias: str, sym: str, b: pd.DataFrame) -> pd.DataFrame:
+            c = cuts.get((alias, sym))
+            return b if c is None else b[b.index >= c]
+
+        bars = {s: keep("base", s, b) for s, b in self._bars.items()}
+        extra = {
+            a: ({s: keep(a, s, b) for s, b in bs.items()}, d) for a, (bs, d) in self._extra.items()
+        }
+        base_cuts = [c for (a, _), c in cuts.items() if a == "base"]
+        index = self.index[self.index >= min(base_cuts)] if base_cuts else self.index
+        return Data(bars, self.bar_duration, extra, index=index, member=self.member.loc[index])
+
 
 # ── lookahead check ──────────────────────────────────────────────────────────
 
@@ -382,3 +398,35 @@ def check_lookahead(
             )
         checked.append(cutoff.isoformat())
     return checked
+
+
+# ── settle check ─────────────────────────────────────────────────────────────
+
+
+def check_settled(
+    strategy: Strategy,
+    data: Data,
+    full: pd.DataFrame,
+    run_index: pd.DatetimeIndex,
+    warmup_cuts: Mapping[tuple[str, str], pd.Timestamp],
+    half_cuts: Mapping[tuple[str, str], pd.Timestamp],
+) -> dict[str, bool]:
+    """Is the strategy's state at the run's start determined by its declared warmup?
+
+    Stateful strategies (entries/exits with hysteresis, crossovers held until the
+    opposite cross) depend on history before their indicator warmup: with only
+    `warmup()` bars they start flat even when they'd be long. The engine loads a
+    settle period on top; this compares decisions over the run computed with only
+    the declared warmup (`path_dependent` if they differ from `full`) and with half
+    the settle period (`settled` if those match `full`, i.e. more history no longer
+    changes anything)."""
+
+    def same(cuts) -> bool:
+        part = evaluate(strategy, data.since(cuts)).reindex(run_index)
+        exp = full.reindex(run_index)
+        return bool(
+            np.isclose(part.to_numpy(), exp.to_numpy(), rtol=1e-9, atol=1e-12, equal_nan=True).all()
+        )
+
+    dependent = not same(warmup_cuts)
+    return {"path_dependent": dependent, "settled": same(half_cuts) if dependent else True}

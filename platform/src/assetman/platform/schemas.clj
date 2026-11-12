@@ -83,3 +83,13 @@
             :description "Set it even though finished runs already read that data (the holdout is then partly in-sample)"}
     :boolean]
    [:note {:optional true} [:maybe :string]]])
+
+(def WalkForwardRequest
+  (conj SweepRequest
+        [:train [:string {:description "Train window length: 3y, 18m, 26w or 90d"}]]
+        [:test [:string {:description "Test window length (also the step between folds)"}]]
+        [:anchored {:optional true
+                    :description "Train from the start of the range each fold (expanding) instead of a fixed window"}
+         :boolean]
+        [:select_by {:optional true :description "Metric that picks each fold's params (default sharpe)"}
+         [:enum "sharpe" "total_return_pct" "sortino"]]))

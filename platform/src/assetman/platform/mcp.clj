@@ -15,6 +15,7 @@
             [assetman.platform.schemas :as schemas]
             [assetman.platform.sweeps :as sweeps]
             [assetman.platform.universes :as universes]
+            [assetman.platform.walkforward :as walkforward]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
             [jsonista.core :as json]
@@ -36,7 +37,8 @@ returns the stored result instantly. Missing market data is ingested automatical
 first use; use list_series to see what is stored.
 
 To tune parameters use run_sweep (a grid of values; every cell counts as a trial in the
-deflated Sharpe). If a lockbox is set (get_lockbox), research runs stop before it; when
+deflated Sharpe). run_walk_forward tells you whether re-tuning that way holds up out of
+sample: it re-picks params on each train window and trades the next window with them. If a lockbox is set (get_lockbox), research runs stop before it; when
 you have settled on one configuration, evaluate_holdout tests it out of sample. Only the
 first holdout evaluation is clean, so evaluate once, at the end, not to pick between
 candidates.")
@@ -146,6 +148,35 @@ candidates.")
     :handler (fn [sys {:keys [id]}]
                (or (sweeps/get-sweep sys id)
                    (throw (ex-info (str "no sweep " id) {:type :bad-request}))))}
+
+   {:name "run_walk_forward"
+    :title "Run walk-forward analysis"
+    :description (str "Per fold: sweep `grid` on a train window, pick the best cell by select_by, run it on "
+                      "the next test window. Returns the stitched out-of-sample metrics, in-sample vs "
+                      "out-of-sample Sharpe, each fold's pick and the current pick (last fold, trained on the "
+                      "latest window). If not finished within wait_seconds, poll get_walk_forward.")
+    :inputSchema (input-schema
+                  (mu/merge schemas/WalkForwardRequest
+                            [:map [:wait_seconds {:optional true :description "How long to wait (default 300)"}
+                                   [:int {:min 0 :max 600}]]]))
+    :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
+    :handler (fn [sys {:keys [wait_seconds] :as args}]
+               (dissoc (walkforward/submit! sys (dissoc args :wait_seconds) {:wait-ms (* 1000 (or wait_seconds 300))})
+                       :equity))}
+
+   {:name "get_walk_forward"
+    :title "Get walk-forward"
+    :description "A walk-forward analysis by id: status, folds and picks, out-of-sample metrics."
+    :inputSchema (input-schema [:map [:id :string]
+                                [:equity_points {:optional true
+                                                 :description "Include the stitched equity curve thinned to ~N points"}
+                                 [:int {:min 0 :max 5000}]]])
+    :annotations {:readOnlyHint true}
+    :handler (fn [sys {:keys [id equity_points]}]
+               (let [r (or (walkforward/get-walk-forward sys id {:max-points (when (pos? (or equity_points 0))
+                                                                                equity_points)})
+                           (throw (ex-info (str "no walk-forward " id) {:type :bad-request})))]
+                 (cond-> r (not (pos? (or equity_points 0))) (dissoc :equity))))}
 
    {:name "get_lockbox"
     :title "Get lockbox"

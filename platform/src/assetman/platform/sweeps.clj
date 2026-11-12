@@ -63,7 +63,9 @@
                                    {})))
              {:param (str/trim k) :values (parse-values v)}))))
 
-(defn- normalize-grid [grid]
+(defn normalize-grid
+  "Grid as [{:param :values}] in order, validated."
+  [grid]
   (let [g (if (map? grid)
             (for [[k vs] grid] {:param (if (keyword? k) (name k) (str k)) :values vs})
             (map #(update % :param (fn [p] (if (keyword? p) (name p) (str p)))) grid))

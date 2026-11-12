@@ -60,7 +60,16 @@
       source TEXT, interval TEXT, spec TEXT NOT NULL, grid TEXT NOT NULL,
       cells TEXT NOT NULL,             -- JSON [{params: {swept param: value}, run: backtest id}]
       created_at TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 1, last_requested_at TEXT NOT NULL)"
-   "CREATE INDEX IF NOT EXISTS sweeps_recent ON sweeps (last_requested_at)"])
+   "CREATE INDEX IF NOT EXISTS sweeps_recent ON sweeps (last_requested_at)"
+   ;; Walk-forward analyses: per fold, a train-window sweep and a test run of its pick.
+   "CREATE TABLE IF NOT EXISTS walk_forwards (
+      id TEXT PRIMARY KEY, strategy TEXT NOT NULL, symbols TEXT NOT NULL, source TEXT, interval TEXT,
+      spec TEXT NOT NULL, config TEXT NOT NULL,
+      folds TEXT NOT NULL,             -- JSON [{train, test, sweep, pick?, test_run?}], last = current pick
+      status TEXT NOT NULL,            -- running | done | failed
+      metrics TEXT, error TEXT, worker TEXT,
+      created_at TEXT NOT NULL, finished_at TEXT, requests INTEGER NOT NULL DEFAULT 1,
+      last_requested_at TEXT NOT NULL)"])
 
 (defn- now [] (str (Instant/now)))
 
@@ -159,12 +168,14 @@
 (defn backtest-family
   "Finished research runs of the same strategy on the same tickers, interval and
   source: the variants tried on this data (any params, ranges, weights). For
-  selection-bias stats; holdout evaluations aren't variants."
+  selection-bias stats; holdout evaluations and walk-forward test runs (chosen
+  without seeing their data) aren't variants."
   [ds {:keys [strategy symbols interval source]}]
   (mapv decode-backtest
         (jdbc/execute! ds ["SELECT id, metrics, spec FROM backtests
                             WHERE strategy=? AND symbols=? AND interval=? AND source=? AND status='done'
-                              AND json_extract(spec, '$.holdout') IS NULL"
+                              AND json_extract(spec, '$.holdout') IS NULL
+                              AND json_extract(spec, '$.walk_forward') IS NULL"
                            strategy (json/write-value-as-string symbols) interval source] opts)))
 
 ;; Runs by id (any order; missing ids are skipped).
@@ -239,6 +250,54 @@
                        (json/write-value-as-string cells) ts ts])
     (sweep ds id)))
 
+;; ── walk-forwards ────────────────────────────────────────────────────────────
+
+(defn- decode-wf [row]
+  (when row
+    (reduce (fn [r k] (update r k #(some-> % (json/read-value json/keyword-keys-object-mapper))))
+            row [:symbols :spec :config :folds :metrics])))
+
+(defn walk-forward [ds id]
+  (decode-wf (jdbc/execute-one! ds ["SELECT * FROM walk_forwards WHERE id=?" id] opts)))
+
+(defn walk-forwards [ds {:keys [limit] :or {limit 50}}]
+  (mapv decode-wf (jdbc/execute! ds ["SELECT * FROM walk_forwards ORDER BY last_requested_at DESC LIMIT ?"
+                                     limit] opts)))
+
+(defn walk-forward-family
+  "Finished walk-forwards of the same strategy on the same tickers, interval and source."
+  [ds {:keys [strategy symbols interval source]}]
+  (mapv decode-wf (jdbc/execute! ds ["SELECT id, metrics FROM walk_forwards
+                                      WHERE strategy=? AND symbols=? AND interval=? AND source=? AND status='done'"
+                                     strategy (json/write-value-as-string symbols) interval source] opts)))
+
+(defn put-walk-forward!
+  "Insert a walk-forward (status running), or count another request for it."
+  [ds {:keys [id spec config folds worker]}]
+  (let [ts (now)]
+    (jdbc/execute! ds ["INSERT INTO walk_forwards (id, strategy, symbols, source, interval, spec, config, folds,
+                          status, worker, created_at, last_requested_at)
+                        VALUES (?,?,?,?,?,?,?,?, 'running', ?,?,?)
+                        ON CONFLICT(id) DO UPDATE SET requests=requests+1, last_requested_at=excluded.last_requested_at"
+                       id (:strategy spec) (json/write-value-as-string (:symbols spec)) (:source spec)
+                       (:interval spec) (json/write-value-as-string spec) (json/write-value-as-string config)
+                       (json/write-value-as-string folds) worker ts ts])
+    (walk-forward ds id)))
+
+(defn update-walk-forward!
+  "Set any of :folds :status :metrics :error :worker (finished_at when status is final)."
+  [ds id {:keys [folds status metrics error worker] :as m}]
+  (let [sets (cond-> []
+               (contains? m :folds) (conj ["folds=?" (json/write-value-as-string folds)])
+               (contains? m :status) (conj ["status=?" status])
+               (contains? m :metrics) (conj ["metrics=?" (some-> metrics json/write-value-as-string)])
+               (contains? m :error) (conj ["error=?" error])
+               (contains? m :worker) (conj ["worker=?" worker])
+               (#{"done" "failed"} status) (conj ["finished_at=?" (now)]))]
+    (when (seq sets)
+      (jdbc/execute! ds (into [(str "UPDATE walk_forwards SET " (str/join ", " (map first sets)) " WHERE id=?")]
+                              (concat (map second sets) [id]))))))
+
 ;; ── universes ────────────────────────────────────────────────────────────────
 
 (defn- decode-universe [row]
@@ -265,7 +324,7 @@
 (def this-worker
   (str (.pid (ProcessHandle/current)) "@" (.getHostName (java.net.InetAddress/getLocalHost))))
 
-(defn- orphaned?
+(defn orphaned?
   "A queued/running run whose worker process on this host no longer exists (crashed
   CLI, restarted server). Runs owned by other hosts are left alone."
   [{:keys [status worker]}]

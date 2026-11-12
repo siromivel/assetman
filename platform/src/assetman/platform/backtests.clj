@@ -283,10 +283,13 @@
   "Normalized spec + data fingerprint + engine version -> {:id :spec :data :engine-version}.
   Asks the engine which bars the run reads (warmup, extra intervals), ingests any
   series never stored, then fingerprints those exact ranges. Research runs are
-  clipped to before the lockbox; `holdout?` evaluates on it instead."
+  clipped to before the lockbox; `holdout?` evaluates on it instead.
+  `walk-forward?` marks a walk-forward test run (not a variant: its params were
+  chosen on earlier data)."
   ([sys request] (identify sys request {}))
-  ([{:keys [engine] :as sys} request {:keys [holdout?]}]
-  (let [spec (apply-lockbox sys (normalize sys request) holdout?)
+  ([{:keys [engine] :as sys} request {:keys [holdout? walk-forward?]}]
+  (let [spec (cond-> (apply-lockbox sys (normalize sys request) holdout?)
+               walk-forward? (assoc :walk_forward true))
         plan* #(engine-call (fn [] (engine/plan engine spec)))
         plan (let [p (plan*)] (if (and (not (:offline spec)) (ensure-series! sys spec p)) (plan*) p))
         data (data-fingerprint sys spec plan)
