@@ -2,18 +2,23 @@
   (:require [assetman.platform.api :as api]
             [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
+            [assetman.platform.engine :as engine]
             [assetman.platform.etl :as etl]
+            [assetman.platform.mcp :as mcp]
             [assetman.platform.system :as system]
             [clojure.pprint :as pp]
             [clojure.string :as str]
             [clojure.tools.cli :as cli])
+  (:import (java.io BufferedReader InputStreamReader OutputStreamWriter PrintStream)
+           (java.nio.charset StandardCharsets))
   (:gen-class))
 
 (def ^:private usage-text
   "Usage: platform <command> [args] [options]
 
 Commands:
-  serve                       start the HTTP API (docs at /api-docs)
+  serve                       start the web UI + HTTP API + MCP-over-HTTP (docs at /api-docs)
+  mcp                         MCP server on stdio (for Claude Code, Claude Desktop, …)
   ingest SOURCE SYMBOL...     fetch + store bars (incremental)
   series                      list stored series
   ingest-runs                 recent ingest runs
@@ -35,6 +40,7 @@ Run `platform <command> --help` for options.")
    "serve" [["-p" "--port PORT" "Port" :default 8080 :parse-fn parse-long]
             [nil "--host HOST" "Bind address" :default "127.0.0.1"]]
    "series" []
+   "mcp" []
    "strategies" []
    "ingest-runs" [["-n" "--limit N" "How many" :default 20 :parse-fn parse-long]]
    "backtests" [["-n" "--limit N" "How many" :default 20 :parse-fn parse-long]
@@ -114,6 +120,18 @@ Run `platform <command> --help` for options.")
     (println))
   0)
 
+(defn- mcp-stdio
+  "Serve MCP on stdin/stdout. Everything else that would print to stdout (Clojure,
+  Java, the embedded Python) is redirected to stderr first."
+  [sys]
+  (let [stdout (OutputStreamWriter. System/out StandardCharsets/UTF_8)
+        stdin (BufferedReader. (InputStreamReader. System/in StandardCharsets/UTF_8))]
+    (System/setOut (PrintStream. System/err true "UTF-8"))
+    (alter-var-root #'*out* (constantly (OutputStreamWriter. System/err StandardCharsets/UTF_8)))
+    (engine/redirect-python-stdout!)
+    (mcp/serve-stdio! sys stdin stdout)
+    0))
+
 (defn run
   "CLI entry point returning an exit code (REPL-friendly; -main exits with it)."
   [& args]
@@ -132,6 +150,7 @@ Run `platform <command> --help` for options.")
               (case cmd
                 "ingest" (ingest sys arguments options)
                 "serve" (do (api/start! sys (assoc options :join? true)) 0)
+                "mcp" (binding [*out* *err*] (mcp-stdio sys))
                 "series" (do (table [:source :symbol :interval :first_ts :last_ts :rows :updated_at]
                                     (catalog/all-series (:catalog sys))) 0)
                 "strategies" (strategies sys)

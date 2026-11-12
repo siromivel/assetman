@@ -11,7 +11,7 @@
   (run-backtest [engine spec]
     "Run one backtest. `spec` keys: :strategy :symbols :source :interval :start :end
     :params :offline :data_dir. Returns {:spec :metrics :stats [{:name :value}]
-    :equity {:index :values} :trades [...]}.")
+    :equity {:index :values :benchmark} :trades [...]}.")
   (strategies [engine]
     "[{:name :doc :params [{:name :type :default}]}]")
   (code-version [engine]
@@ -35,3 +35,10 @@
   (code-version [_] (call "code_version")))
 
 (def default-engine (->PythonEngine))
+
+(defn redirect-python-stdout!
+  "Point Python's sys.stdout at stderr (for the MCP stdio transport, where stdout
+  must carry only protocol messages). Initializes the embedded interpreter."
+  []
+  @init
+  (py/run-simple-string "import sys\nsys.stdout = sys.stderr\n"))

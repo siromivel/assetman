@@ -1,11 +1,16 @@
 (ns assetman.platform.api
-  "HTTP API (JSON). OpenAPI spec at /openapi.json, interactive docs at /api-docs.
+  "HTTP server: JSON API under /api (OpenAPI spec at /openapi.json, interactive docs
+  at /api-docs), the web UI (assetman.platform.web) and MCP over HTTP at /mcp.
 
   Handlers are thin: all behavior lives in the service namespaces (backtests, etl,
-  catalog) so the CLI and the MCP server share it."
+  catalog) so the CLI, web UI and MCP server share it."
   (:require [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
+            [assetman.platform.mcp :as mcp]
+            [assetman.platform.schemas :refer [BacktestRequest IngestRequest RunFilters]]
+            [assetman.platform.web :as web]
+            [clojure.string :as str]
             [clojure.tools.logging :as log]
             [muuntaja.core :as m]
             [reitit.coercion.malli :as rcm]
@@ -17,32 +22,6 @@
             [reitit.ring.middleware.parameters :as parameters]
             [reitit.swagger-ui :as swagger-ui]
             [ring.adapter.jetty :as jetty]))
-
-;; ── schemas ─────────────────────────────────────────────────────────────────
-
-(def Interval [:enum "1m" "5m" "15m" "1h" "4h" "1d" "1wk"])
-
-(def BacktestRequest
-  [:map
-   [:strategy :string]
-   [:symbols [:vector {:min 1} :string]]
-   [:source {:optional true} :string]
-   [:interval {:optional true} Interval]
-   [:start {:optional true} [:maybe :string]]
-   [:end {:optional true} [:maybe :string]]
-   [:params {:optional true} [:map-of :keyword :any]]
-   [:offline {:optional true} :boolean]
-   [:wait {:optional true :description "Seconds to wait for completion (default 0)"}
-    [:int {:min 0 :max 600}]]])
-
-(def IngestRequest
-  [:map
-   [:source :string]
-   [:symbols [:vector {:min 1} :string]]
-   [:interval {:optional true} Interval]
-   [:start {:optional true} [:maybe :string]]
-   [:end {:optional true} [:maybe :string]]
-   [:force {:optional true} :boolean]])
 
 ;; ── handlers ────────────────────────────────────────────────────────────────
 
@@ -61,8 +40,8 @@
     {:status (if (#{"done" "failed"} (:status run)) 200 202)
      :body (run-view run)}))
 
-(defn- get-backtest [sys {{{:keys [id]} :path {:keys [result]} :query} :parameters}]
-  (if-let [run (backtests/get-run sys id {:result? (not= false result)})]
+(defn- get-backtest [sys {{{:keys [id]} :path {:keys [result points]} :query} :parameters}]
+  (if-let [run (backtests/get-run sys id {:result? (not= false result) :max-points points})]
     (ok (run-view run))
     {:status 404 :body {:error (str "no backtest " id)}}))
 
@@ -83,24 +62,26 @@
     ["/backtests"
      {:get {:summary "Past runs (deduplicated), most recently requested first"
             :tags #{"backtests"}
-            :parameters {:query [:map
-                                 [:strategy {:optional true} :string]
-                                 [:symbol {:optional true} :string]
-                                 [:status {:optional true} [:enum "queued" "running" "done" "failed"]]
-                                 [:limit {:optional true} [:int {:min 1 :max 500}]]]}
+            :parameters {:query RunFilters}
             :handler (fn [{{q :query} :parameters}] (ok (mapv run-view (backtests/list-runs sys q))))}
       :post {:summary "Run a backtest (returns the existing run if an identical one exists)"
              :description "202 while queued/running; poll the returned link. Pass `wait` to block."
              :tags #{"backtests"}
-             :parameters {:body BacktestRequest}
+             :parameters {:body (conj BacktestRequest
+                                      [:wait {:optional true :description "Seconds to wait for completion (default 0)"}
+                                       [:int {:min 0 :max 600}]])}
              :handler (partial submit-backtest sys)}}]
 
     ["/backtests/:id"
      {:get {:summary "One run, including its result when done"
             :tags #{"backtests"}
             :parameters {:path [:map [:id :string]]
-                         :query [:map [:result {:optional true :description "include result (default true)"}
-                                       :boolean]]}
+                         :query [:map
+                                 [:result {:optional true :description "include result (default true)"}
+                                  :boolean]
+                                 [:points {:optional true
+                                           :description "thin the equity curve to about this many points"}
+                                  [:int {:min 10}]]]}
             :handler (partial get-backtest sys)}}]
 
     ["/series"
@@ -140,7 +121,11 @@
              :tags #{"data"}
              :parameters {:body [:map [:ids {:optional true} [:vector :int]]
                                  [:source {:optional true} :string]]}
-             :handler (fn [{{b :body} :parameters}] (ok (etl/retry-dead-letters! sys b)))}}]]])
+             :handler (fn [{{b :body} :parameters}] (ok (etl/retry-dead-letters! sys b)))}}]]
+
+   ["/mcp" {:no-doc true
+            :post {:handler (mcp/http-handler sys)}
+            :get {:handler (fn [_] {:status 405 :headers {"Allow" "POST"} :body {:error "use POST"}})}}]])
 
 ;; ── app ─────────────────────────────────────────────────────────────────────
 
@@ -156,10 +141,34 @@
                                  (log/error e "unhandled error" (:uri req))
                                  {:status 500 :body {:error (or (ex-message e) (str (class e)))}})})))
 
+(defn- local-host? [host]
+  (contains? #{"localhost" "127.0.0.1" "[::1]" "::1"} host))
+
+(defn- origin-host [origin]
+  (try (.getHost (java.net.URI. origin)) (catch Exception _ nil)))
+
+(defn wrap-origin-check
+  "Reject state-changing requests (and all MCP traffic) whose Origin is a foreign
+  site: the server has no auth, so this stops other web pages from driving it
+  through the browser (CSRF / DNS rebinding). Same-origin and localhost pass;
+  requests without an Origin (curl, MCP clients, the CLI) pass."
+  [handler]
+  (fn [{:keys [request-method headers uri] :as req}]
+    (let [origin (get headers "origin")
+          host (some-> (get headers "host") (str/replace #":\d+$" ""))]
+      (if (and origin
+               (or (not (#{:get :head :options} request-method)) (str/starts-with? uri "/mcp"))
+               (let [oh (origin-host origin)]
+                 (not (or (local-host? oh) (= oh host)))))
+        {:status 403 :headers {"Content-Type" "application/json"}
+         :body "{\"error\":\"cross-origin request refused\"}"}
+        (handler req)))))
+
 (defn handler [sys]
-  (ring/ring-handler
+  (wrap-origin-check
+   (ring/ring-handler
    (ring/router
-    (routes sys)
+    (into (routes sys) (web/routes sys))
     {:data {:coercion (rcm/create {:error-keys #{:humanized :in}})
             :muuntaja m/instance
             :middleware [openapi/openapi-feature
@@ -171,16 +180,17 @@
                          coercion/coerce-response-middleware
                          coercion/coerce-request-middleware]}})
    (ring/routes
+    (ring/create-resource-handler {:path "/static" :root "public"})
     (swagger-ui/create-swagger-ui-handler {:path "/api-docs" :url "/openapi.json"})
     (ring/redirect-trailing-slash-handler)
     (ring/create-default-handler
      {:not-found (constantly {:status 404 :headers {"Content-Type" "application/json"}
-                              :body "{\"error\":\"not found\"}"})}))))
+                              :body "{\"error\":\"not found\"}"})})))))
 
 (defn start!
   "Start Jetty. Returns the server (call .stop on it)."
   [sys {:keys [port host join?] :or {port 8080 host "127.0.0.1" join? false}}]
   (log/info "warming up engine…")
   (backtests/strategies sys)
-  (log/info (str "assetman API on http://" host ":" port "  (docs: /api-docs)"))
+  (log/info (str "assetman on http://" host ":" port "  (UI: /  API docs: /api-docs  MCP: /mcp)"))
   (jetty/run-jetty (handler sys) {:port port :host host :join? join?}))

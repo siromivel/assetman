@@ -1,4 +1,4 @@
-{:paths ["src"]
+{:paths ["src" "resources"]
  :deps {org.clojure/clojure {:mvn/version "1.12.6"}
         org.clojure/tools.cli {:mvn/version "1.4.256"}
         clj-python/libpython-clj {:mvn/version "2.026"}
@@ -15,7 +15,9 @@
         metosin/reitit-malli {:mvn/version "0.11.0"}
         metosin/reitit-middleware {:mvn/version "0.11.0"}
         fi.metosin/reitit-openapi {:mvn/version "0.11.0"}
-        metosin/reitit-swagger-ui {:mvn/version "0.11.0"}}
+        metosin/reitit-swagger-ui {:mvn/version "0.11.0"}
+        ;; web UI (server-rendered)
+        hiccup/hiccup {:mvn/version "2.0.0"}}
  ;; libpython-clj loads libpython via JNA; JDK 21+ warns without --enable-native-access.
  :aliases
  {:run {:jvm-opts ["--enable-native-access=ALL-UNNAMED"]

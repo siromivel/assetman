@@ -171,26 +171,52 @@
                                                            (try (execute! sys job)
                                                                 (finally (.remove ^ConcurrentHashMap jobs id))))))))
 
+(defn downsample-equity
+  "Thin an equity curve to roughly `max-points` points for display: per bucket keep
+  the first point and the strategy's min and max (so drawdowns and spikes survive),
+  plus the last point. Adds :downsampled_from when it thins anything."
+  [{:keys [index values benchmark] :as equity} max-points]
+  (let [values (vec values)
+        n (count values)]
+    (if (or (nil? max-points) (<= n (max 3 max-points)))
+      equity
+      (let [buckets (max 1 (quot max-points 3))
+            size (/ n (double buckets))
+            v #(or (nth values %) 0.0)
+            keep (into (sorted-set (dec n))
+                       (mapcat (fn [b]
+                                 (let [lo (long (* b size))
+                                       hi (min n (long (* (inc b) size)))
+                                       idx (range lo hi)]
+                                   (when (< lo hi) [lo (apply min-key v idx) (apply max-key v idx)]))))
+                       (range buckets))
+            pick (fn [xs] (let [xs (vec xs)] (mapv #(nth xs %) keep)))]
+        (cond-> {:index (pick index) :values (pick values) :downsampled_from n}
+          benchmark (assoc :benchmark (pick benchmark)))))))
+
 (defn get-run
-  "Registry row, plus the stored result when `result?` and the run is done."
+  "Registry row, plus the stored result when `result?` and the run is done.
+  `max-points` thins the equity curve (see downsample-equity)."
   ([sys id] (get-run sys id {}))
-  ([{:keys [catalog data-dir]} id {:keys [result?]}]
+  ([{:keys [catalog data-dir]} id {:keys [result? max-points]}]
    (when-let [row (catalog/backtest catalog id)]
      (cond-> row
-       (and result? (= "done" (:status row))) (assoc :result (read-result data-dir id))))))
+       (and result? (= "done" (:status row)))
+       (assoc :result (cond-> (read-result data-dir id)
+                        max-points (update :equity downsample-equity max-points)))))))
 
 (defn submit!
   "Request a backtest. Returns the registry row plus :cached? (true when an
   identical run already exists). With :wait-ms, blocks up to that long for it to
   finish. Throws ex-info {:type :bad-request} for invalid requests."
-  [sys request {:keys [wait-ms result?]}]
+  [sys request {:keys [wait-ms result? max-points]}]
   (let [job (identify sys request)
         {:keys [row enqueue?]} (catalog/claim-backtest! (:catalog sys) (assoc job :worker catalog/this-worker))
         fut (if enqueue? (enqueue! sys job) (.get ^ConcurrentHashMap jobs (:id job)))]
     (when (and wait-ms fut)
       (try (.get ^Future fut (long wait-ms) TimeUnit/MILLISECONDS)
            (catch TimeoutException _ nil)))
-    (assoc (get-run sys (:id job) {:result? result?})
+    (assoc (get-run sys (:id job) {:result? result? :max-points max-points})
            :cached? (and (not enqueue?) (= "done" (:status row))))))
 
 (defn list-runs [{:keys [catalog]} filters]

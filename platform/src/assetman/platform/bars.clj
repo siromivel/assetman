@@ -23,7 +23,7 @@
   (or (intervals interval)
       (throw (ex-info (str "unknown interval " (pr-str interval)
                            "; expected one of " (str/join ", " (keys intervals)))
-                      {:interval interval}))))
+                      {:type :bad-request :interval interval}))))
 
 (defn utc ^LocalDateTime [^Instant i] (LocalDateTime/ofInstant i ZoneOffset/UTC))
 (defn ->instant ^Instant [^LocalDateTime t] (.toInstant t ZoneOffset/UTC))

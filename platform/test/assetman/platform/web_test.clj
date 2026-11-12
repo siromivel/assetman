@@ -1,0 +1,48 @@
+(ns assetman.platform.web-test
+  (:require [assetman.platform.api :as api]
+            [assetman.platform.test-util :refer [seeded-system]]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [ring.mock.request :as mock]))
+
+(defn- body [resp] (let [b (:body resp)] (if (string? b) b (some-> b slurp))))
+
+(defn- submit [app form]
+  (app (-> (mock/request :post "/runs" form) (mock/header "host" "localhost"))))
+
+(deftest backtest-flow
+  (let [app (api/handler (seeded-system))]
+    (testing "form lists strategies and their params"
+      (let [r (app (mock/request :get "/"))]
+        (is (= 200 (:status r)))
+        (is (str/includes? (body r) "name=\"p.ma_crossover.fast\""))
+        (is (str/includes? (body r) "<option selected=\"selected\" value=\"ma_crossover\">"))))
+    (testing "submitting redirects to the run, which renders results"
+      (let [r (submit app {"strategy" "ma_crossover" "symbols" "SPY" "source" "yahoo" "interval" "1d"
+                           "start" "" "end" "" "p.ma_crossover.fast" "10" "p.ma_crossover.slow" ""})
+            loc (get-in r [:headers "Location"])]
+        (is (= 303 (:status r)))
+        (is (re-matches #"/runs/[0-9a-f]{24}" loc))
+        (let [page (body (app (mock/request :get loc)))]
+          (is (str/includes? page "12.50%"))
+          (is (str/includes? page "id=\"equity-data\""))
+          (is (str/includes? page "fast=10"))
+          (testing "edit & re-run carries the params"
+            (is (str/includes? page "p.ma_crossover.fast=10"))))
+        (testing "runs list shows it once, even after resubmitting"
+          (submit app {"strategy" "ma_crossover" "symbols" "SPY" "p.ma_crossover.fast" "10"})
+          (let [page (body (app (mock/request :get "/runs")))]
+            (is (= 1 (count (re-seq #"href=\"/runs/[0-9a-f]{24}\"><span class=\"badge" page))))))))
+    (testing "invalid input re-renders the form with the error and the user's values"
+      (let [r (submit app {"strategy" "ma_crossover" "symbols" "SPY" "p.ma_crossover.fast" "ten"})]
+        (is (= 400 (:status r)))
+        (is (str/includes? (body r) "must be integer"))
+        (is (str/includes? (body r) "value=\"ten\""))))
+    (testing "user input is escaped"
+      (let [r (submit app {"strategy" "ma_crossover" "symbols" "<script>x</script>"
+                           "source" "nope"})]
+        (is (= 400 (:status r)))
+        (is (not (str/includes? (body r) "<script>x</script>")))))
+    (is (= 404 (:status (app (mock/request :get "/runs/nope")))))
+    (is (str/includes? (body (app (mock/request :get "/data"))) "SPY"))
+    (is (= 200 (:status (app (mock/request :get "/static/app.js")))))))

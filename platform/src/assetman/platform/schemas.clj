@@ -1,0 +1,37 @@
+(ns assetman.platform.schemas
+  "Malli schemas for requests, shared by the HTTP API (OpenAPI) and the MCP server
+  (JSON Schema tool inputs).")
+
+(def Interval [:enum "1m" "5m" "15m" "1h" "4h" "1d" "1wk"])
+
+(def Date
+  [:maybe [:string {:description "ISO date (YYYY-MM-DD) or instant; ranges are [start, end)"}]])
+
+(def BacktestRequest
+  [:map
+   [:strategy [:string {:description "Strategy name (see list_strategies)"}]]
+   [:symbols [:vector {:min 1 :description "Tickers; exactly one is supported for now"} :string]]
+   [:source {:optional true} [:string {:description "Data source: yahoo (default) or binance"}]]
+   [:interval {:optional true :description "Bar interval (default 1d)"} Interval]
+   [:start {:optional true} Date]
+   [:end {:optional true} Date]
+   [:params {:optional true
+             :description "Strategy + portfolio params; omitted ones take their defaults"}
+    [:map-of :keyword :any]]
+   [:offline {:optional true :description "Use synthetic prices instead of stored data"} :boolean]])
+
+(def IngestRequest
+  [:map
+   [:source [:string {:description "yahoo or binance"}]]
+   [:symbols [:vector {:min 1} :string]]
+   [:interval {:optional true :description "Bar interval (default 1d)"} Interval]
+   [:start {:optional true} Date]
+   [:end {:optional true} Date]
+   [:force {:optional true :description "Re-fetch the whole range instead of only gaps"} :boolean]])
+
+(def RunFilters
+  [:map
+   [:strategy {:optional true} :string]
+   [:symbol {:optional true} :string]
+   [:status {:optional true} [:enum "queued" "running" "done" "failed"]]
+   [:limit {:optional true} [:int {:min 1 :max 500}]]])
