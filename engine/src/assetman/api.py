@@ -25,7 +25,7 @@ import pandas as pd
 import vectorbt as vbt
 
 from assetman import portfolio
-from assetman.data import load_prices, synthetic_prices
+from assetman.data import load_open_close, synthetic_prices
 from assetman.strategies import buy_and_hold, ma_crossover_position
 
 # name -> fn(close: DataFrame, **params) -> held-position mask (see strategies/base.py)
@@ -35,9 +35,17 @@ STRATEGIES: dict[str, Callable[..., pd.DataFrame]] = {
 }
 
 # Portfolio settings every strategy accepts (forwarded to the portfolio builder).
-COMMON_PARAMS: dict[str, Any] = {"init_cash": 10_000.0, "fees": 0.001}
+COMMON_PARAMS: dict[str, Any] = {
+    "init_cash": 10_000.0,
+    "fees": 0.001,  # fraction of traded value, per fill
+    "slippage": 0.0005,  # fraction of price, always adverse
+    "execution": "next_open",  # or "close"; see assetman.portfolio
+}
 
-# Canonical interval -> pandas frequency (vectorbt uses it to annualise stats).
+# Allowed values for string params (exposed as `choices` in describe_strategies).
+PARAM_CHOICES: dict[str, list[str]] = {"execution": list(portfolio.EXECUTION)}
+
+# Supported intervals -> nominal pandas frequency (a fallback; stats annualize from the bars).
 FREQ = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h", "1d": "1D", "1wk": "7D"}
 
 _TYPES = {bool: "boolean", int: "integer", float: "number", str: "string"}
@@ -66,6 +74,7 @@ def describe_strategies() -> list[dict[str, Any]]:
         fn = STRATEGIES[name]
         params = [
             {"name": k, "type": _TYPES.get(type(v), "string"), "default": v}
+            | ({"choices": PARAM_CHOICES[k]} if k in PARAM_CHOICES else {})
             for k, v in _param_defaults(name).items()
         ]
         doc = inspect.getdoc(fn) or ""
@@ -103,6 +112,8 @@ def resolve_params(name: str, params: dict[str, Any] | None) -> dict[str, Any]:
             v = int(v)
         elif isinstance(default, float):
             v = float(v)
+        if k in PARAM_CHOICES and v not in PARAM_CHOICES[k]:
+            raise ValueError(f"param {k} must be one of {PARAM_CHOICES[k]}, got {v!r}")
         out[k] = v
     return out
 
@@ -113,25 +124,28 @@ def parse_symbol(symbol: str, default_source: str) -> tuple[str, str]:
     return (src, sym) if sep else (default_source, symbol)
 
 
-def _load_close(spec: dict[str, Any], symbols: list[str], interval: str) -> pd.DataFrame:
+def _load_prices(
+    spec: dict[str, Any], symbols: list[str], interval: str
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(open, close), one column per symbol, on the timestamps every symbol has
+    (e.g. crypto weekends drop out next to equities)."""
     if spec.get("offline"):
-        return synthetic_prices(symbols=symbols)
+        close = synthetic_prices(symbols=symbols)
+        return close.shift(1).fillna(close), close
     default_source = spec.get("source") or "yahoo"
-    cols = []
+    frames = {}
     for s in symbols:
         source, sym = parse_symbol(s, default_source)
-        cols.append(
-            load_prices(
-                sym,
-                source=source,
-                interval=interval,
-                start=spec.get("start"),
-                end=spec.get("end"),
-                root=spec.get("data_dir"),
-            ).rename(s)
+        frames[s] = load_open_close(
+            sym,
+            source=source,
+            interval=interval,
+            start=spec.get("start"),
+            end=spec.get("end"),
+            root=spec.get("data_dir"),
         )
-    # Align on timestamps every asset has (e.g. crypto weekends drop out next to equities).
-    return pd.concat(cols, axis=1, join="inner").dropna()
+    both = pd.concat(frames, axis=1, join="inner").dropna()
+    return both.xs("open", axis=1, level=1), both.xs("close", axis=1, level=1)
 
 
 def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
@@ -162,7 +176,7 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
     weights = portfolio.normalize_weights(symbols, spec.get("weights"))
     rebalance = spec.get("rebalance")
 
-    close = _load_close(spec, symbols, interval)
+    open_, close = _load_prices(spec, symbols, interval)
     if len(close) < 2:
         raise ValueError("not enough overlapping price data in the requested range")
 
@@ -172,10 +186,13 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
         close,
         position,
         weights,
+        open=open_,
+        execution=params["execution"],
         rebalance=rebalance,
         init_cash=params["init_cash"],
         fees=params["fees"],
-        freq=FREQ[interval],
+        slippage=params["slippage"],
+        freq=portfolio.bar_freq(close.index, fallback=FREQ[interval]),
     )
     equity = pf.value()
     benchmark = portfolio.benchmark_value(close, weights, params["init_cash"])
@@ -186,7 +203,11 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
     return _to_jsonable(
         {
             "spec": spec | {"params": params, "weights": weights.to_dict(), "rebalance": rebalance},
-            "metrics": _metrics(stats) | {"benchmark_return_pct": bench_return},
+            "metrics": _metrics(stats)
+            | {
+                "benchmark_return_pct": bench_return,
+                "periods_per_year": portfolio.periods_per_year(close.index),
+            },
             "stats": [{"name": k, "value": v} for k, v in stats.items()],
             "equity": {
                 "index": [ts.isoformat() for ts in equity.index],

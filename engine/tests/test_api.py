@@ -30,7 +30,15 @@ def test_run_backtest_offline_is_json_safe():
     assert res["equity"]["benchmark"][0] == res["equity"]["values"][0]
     assert res["metrics"]["trades"] == len(res["trades"])
     assert {"symbol", "entry_ts", "exit_ts", "pnl", "return"} <= set(res["trades"][0])
-    assert res["spec"]["params"] == {"fast": 10, "slow": 30, "init_cash": 10_000.0, "fees": 0.001}
+    assert res["spec"]["params"] == {
+        "fast": 10,
+        "slow": 30,
+        "init_cash": 10_000.0,
+        "fees": 0.001,
+        "slippage": 0.0005,
+        "execution": "next_open",
+    }
+    assert res["metrics"]["periods_per_year"] > 0
 
 
 def test_unknown_strategy():
@@ -44,6 +52,12 @@ def test_describe_strategies():
     params = {p["name"]: p for p in ma["params"]}
     assert params["fast"] == {"name": "fast", "type": "integer", "default": 20}
     assert params["fees"]["type"] == "number"
+    assert params["execution"] == {
+        "name": "execution",
+        "type": "string",
+        "default": "next_open",
+        "choices": ["next_open", "close"],
+    }
     assert ma["doc"]
 
 
@@ -53,6 +67,8 @@ def test_resolve_params():
         resolve_params("ma_crossover", {"fsat": 5})
     with pytest.raises(ValueError, match="integer"):
         resolve_params("ma_crossover", {"fast": 5.5})
+    with pytest.raises(ValueError, match="one of"):
+        resolve_params("ma_crossover", {"execution": "tomorrow"})
 
 
 def test_code_version_is_stable():

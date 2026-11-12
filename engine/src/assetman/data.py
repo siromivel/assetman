@@ -88,6 +88,21 @@ def load_prices(
     return pd.concat([one(s) for s in symbols], axis=1).dropna()
 
 
+def load_open_close(
+    symbol: str,
+    source: str = "yahoo",
+    interval: str = "1d",
+    start: str | None = None,
+    end: str | None = None,
+    root: str | os.PathLike | None = None,
+) -> pd.DataFrame:
+    """Adjusted open and close: the open is scaled by the same adj_close/close factor
+    as the close, so opens and closes are comparable across splits and dividends."""
+    bars = load_bars(symbol, source, interval, start, end, root)
+    factor = (bars["adj_close"] / bars["close"]).fillna(1.0)
+    return pd.DataFrame({"open": bars["open"] * factor, "close": bars["close"] * factor})
+
+
 def synthetic_prices(
     n: int = 1000,
     symbols: list[str] | None = None,

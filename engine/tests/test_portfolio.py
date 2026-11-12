@@ -27,7 +27,12 @@ def test_position_matches_from_signals(close):
     one = close[["A"]]
     pf_old = ma_crossover(one["A"], fast=10, slow=30)
     pf_new = portfolio.simulate(
-        one, ma_crossover_position(one, fast=10, slow=30), pd.Series({"A": 1.0})
+        one,
+        ma_crossover_position(one, fast=10, slow=30),
+        pd.Series({"A": 1.0}),
+        execution="close",
+        slippage=0.0,
+        freq="1D",
     )
     assert np.isclose(pf_old.total_return(), pf_new.total_return())
     assert pf_old.trades.count() == pf_new.trades.count()
@@ -47,7 +52,9 @@ def test_orders_only_on_changes_and_rebalances():
 
 def test_static_allocation_tracks_benchmark(close):
     w = pd.Series({"A": 0.6, "B": 0.3, "C": 0.1})
-    pf = portfolio.simulate(close, buy_and_hold(close), w, fees=0.0)
+    pf = portfolio.simulate(
+        close, buy_and_hold(close), w, execution="close", fees=0.0, slippage=0.0
+    )
     bench = portfolio.benchmark_value(close, w, 10_000.0)
     assert np.allclose(pf.value().to_numpy(), bench.to_numpy())
 
@@ -55,7 +62,13 @@ def test_static_allocation_tracks_benchmark(close):
 def test_rebalancing_holds_weights(close):
     w = pd.Series({"A": 0.5, "B": 0.5})
     pf = portfolio.simulate(
-        close[["A", "B"]], buy_and_hold(close[["A", "B"]]), w, rebalance="monthly", fees=0.0
+        close[["A", "B"]],
+        buy_and_hold(close[["A", "B"]]),
+        w,
+        rebalance="monthly",
+        execution="close",
+        fees=0.0,
+        slippage=0.0,
     )
     alloc = pf.asset_value(group_by=False).div(pf.value(), axis=0)
     starts = portfolio.rebalance_starts(close.index, "monthly")
@@ -86,7 +99,44 @@ def test_buy_and_hold_registered():
             "strategy": "buy_and_hold",
             "symbols": ["A", "B"],
             "offline": True,
-            "params": {"fees": 0.0},
+            "params": {"fees": 0.0, "slippage": 0.0, "execution": "close"},
         }
     )
     assert np.isclose(res["metrics"]["total_return_pct"], res["metrics"]["benchmark_return_pct"])
+
+
+def test_next_open_fills_at_the_following_open():
+    idx = pd.date_range("2024-01-01", periods=5, freq="D")
+    close = pd.DataFrame({"A": [10.0, 11.0, 12.0, 13.0, 14.0]}, index=idx)
+    open_ = pd.DataFrame({"A": [9.0, 10.5, 11.5, 12.5, 13.5]}, index=idx)
+    pos = pd.DataFrame({"A": [False, True, True, False, False]}, index=idx)
+    pf = portfolio.simulate(close, pos, pd.Series({"A": 1.0}), open=open_, fees=0.0, slippage=0.0)
+    orders = pf.orders.records_readable
+    assert orders["Timestamp"].tolist() == [idx[2], idx[4]]  # signal bar + 1
+    assert orders["Price"].tolist() == [11.5, 13.5]  # at the open
+
+
+def test_slippage_is_adverse():
+    idx = pd.date_range("2024-01-01", periods=3, freq="D")
+    close = pd.DataFrame({"A": [10.0, 10.0, 10.0]}, index=idx)
+    pos = pd.DataFrame({"A": [True, True, False]}, index=idx)
+    pf = portfolio.simulate(
+        close, pos, pd.Series({"A": 1.0}), execution="close", fees=0.0, slippage=0.01
+    )
+    buy, sell = pf.orders.records_readable["Price"].tolist()
+    assert (buy, sell) == (pytest.approx(10.1), pytest.approx(9.9))
+
+
+def test_annualization_follows_the_bars():
+    business = pd.bdate_range("2020-01-01", "2023-12-31")
+    assert portfolio.periods_per_year(business) == pytest.approx(261, abs=1)
+    hourly = pd.date_range("2024-01-01", periods=24 * 400, freq="h")
+    assert portfolio.periods_per_year(hourly) == pytest.approx(8766, rel=1e-3)
+    assert portfolio.periods_per_year(business[:1]) is None
+
+
+def test_rebalancing_counts_positions_not_partial_fills():
+    res = run_backtest(
+        {"strategy": "buy_and_hold", "symbols": ["A", "B"], "offline": True, "rebalance": "monthly"}
+    )
+    assert res["metrics"]["trades"] == 2

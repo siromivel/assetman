@@ -116,19 +116,30 @@
 
 ;; ── new backtest ────────────────────────────────────────────────────────────
 
-(defn- param-field [strategy {:keys [name type default]} values]
+(defn- default-label [v]
+  (if (and (number? v) (not (integer? v)))
+    (-> (format "%.8f" (double v)) (str/replace #"0+$" "") (str/replace #"\.$" ""))
+    (str v)))
+
+(defn- param-field [strategy {:keys [name type default choices]} values]
   (let [field (str "p." strategy "." name)
         v (get values field)
         id (str "f-" strategy "-" name)]
     [:label.field {:for id}
      [:span.label name]
-     (case type
-       "boolean" [:input {:type "checkbox" :id id :name field
+     (cond
+       (seq choices)
+       [:select {:id id :name field}
+        (for [c choices] [:option {:value c :selected (= c (or (not-empty v) default))} c])]
+
+       (= "boolean" type)
+       [:input {:type "checkbox" :id id :name field
                           :checked (if (contains? values field) (= "on" v) (true? default))}]
+       :else
        [:input {:type (if (#{"integer" "number"} type) "number" "text")
                 :step (case type "integer" "1" "number" "any" nil)
-                :id id :name field :value v :placeholder (str default)}])
-     [:span.hint type ", default " (str default)]]))
+                :id id :name field :value v :placeholder (default-label default)}])
+     [:span.hint type ", default " (default-label default)]]))
 
 (defn- source-options [sys selected]
   (for [[id src] (sort-by key (:sources sys))]
@@ -345,6 +356,24 @@
    (tile "Win rate" (fmt-pct win_rate_pct))
    (tile "Trades" (fmt-num trades))])
 
+(defn- bps [x] (when (number? x) (str (fmt-compact (* 10000 (double x)) 2) " bps")))
+
+(defn- execution-note
+  "The assumptions behind the numbers, in one line."
+  [params {:keys [periods_per_year]}]
+  (let [p (update-keys params #(if (keyword? %) (name %) (str %)))
+        timing (case (get p "execution")
+                 "next_open" "Fills at the next bar's open"
+                 "close" "Fills at the signal bar's close (optimistic)"
+                 nil)]
+    [:p.hint.assumptions
+     (str/join " · " (remove nil? [timing
+                                   (some->> (bps (get p "slippage")) (str "slippage "))
+                                   (some->> (bps (get p "fees")) (str "fees "))
+                                   (when (number? periods_per_year)
+                                     (str "annualized over " (fmt-compact periods_per_year 0)
+                                          " bars/year"))]))]))
+
 (defn- stat-value [v]
   (cond (number? v) (fmt-compact v)
         (and (string? v) (re-matches #"\d{4}-\d\d-\d\dT.*" v)) (fmt-ts v)
@@ -423,6 +452,7 @@
                 "done"
                 (list
                  (metric-tiles (:metrics result))
+                 (execution-note params (:metrics result))
                  [:section.card
                   [:h2 "Equity"]
                   [:div#equity-chart.chart {:aria-label "Portfolio value of the strategy and buy & hold over time"}

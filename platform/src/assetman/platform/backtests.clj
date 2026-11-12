@@ -41,9 +41,12 @@
            (throw (bad-request (str "invalid date " (pr-str x) "; use YYYY-MM-DD or an ISO instant")
                                {:value x}))))))
 
-(defn- coerce-param [strategy {:keys [name type]} v]
+(defn- coerce-param [strategy {:keys [name type choices]} v]
   (let [fail #(throw (bad-request (str "param " name " of " strategy " must be " type ", got " (pr-str v))
                                   {:param name}))]
+    (when (and (seq choices) (not (some #{v} choices)))
+      (throw (bad-request (str "param " name " must be one of " (str/join ", " choices) ", got " (pr-str v))
+                          {:param name :choices choices})))
     (case type
       "integer" (cond (integer? v) (long v)
                       (and (number? v) (== v (Math/rint (double v)))) (long v)
