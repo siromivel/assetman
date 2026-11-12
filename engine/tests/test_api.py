@@ -22,7 +22,7 @@ def test_run_backtest_offline_is_json_safe():
         }
     )
     json.dumps(res, allow_nan=False)  # must round-trip as strict JSON
-    assert set(res) == {"spec", "metrics", "stats", "equity", "assets", "trades"}
+    assert set(res) == {"spec", "metrics", "stats", "equity", "assets", "trades", "bias"}
     assert math.isfinite(res["metrics"]["total_return_pct"])
     assert res["stats"][0]["name"] == "Start"  # ordered as vectorbt reports them
     assert len(res["equity"]["index"]) == len(res["equity"]["values"]) > 0
@@ -37,6 +37,10 @@ def test_run_backtest_offline_is_json_safe():
         "fees": 0.001,
         "slippage": 0.0005,
         "execution": "next_open",
+        "ma": "sma",
+        "band": 0.02,
+        "target_vol": 0.0,
+        "vol_window": 20,
     }
     assert res["metrics"]["periods_per_year"] > 0
 
@@ -50,14 +54,16 @@ def test_unknown_strategy():
 def test_describe_strategies():
     (ma,) = [s for s in describe_strategies() if s["name"] == "ma_crossover"]
     params = {p["name"]: p for p in ma["params"]}
-    assert params["fast"] == {"name": "fast", "type": "integer", "default": 20}
-    assert params["fees"]["type"] == "number"
-    assert params["execution"] == {
-        "name": "execution",
-        "type": "string",
-        "default": "next_open",
-        "choices": ["next_open", "close"],
+    assert params["fast"] == {
+        "name": "fast",
+        "type": "integer",
+        "default": 20,
+        "doc": "fast moving-average window (bars)",
+        "min": 1,
     }
+    assert params["fees"]["type"] == "number"
+    assert params["execution"]["choices"] == ["next_open", "close"]
+    assert ma["kind"] == "signal"
     assert ma["doc"]
 
 

@@ -15,9 +15,12 @@
             [assetman.platform.catalog :as catalog]
             [assetman.platform.engine :as engine]
             [assetman.platform.etl :as etl]
+            [assetman.platform.selection :as selection]
             [assetman.platform.store :as store]
+            [assetman.platform.universes :as universes]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [clojure.tools.logging :as log]
             [clojure.walk :as walk]
             [jsonista.core :as json])
   (:import (java.io File)
@@ -41,19 +44,24 @@
            (throw (bad-request (str "invalid date " (pr-str x) "; use YYYY-MM-DD or an ISO instant")
                                {:value x}))))))
 
-(defn- coerce-param [strategy {:keys [name type choices]} v]
+(defn- coerce-param [strategy {:keys [name type choices min max]} v]
   (let [fail #(throw (bad-request (str "param " name " of " strategy " must be " type ", got " (pr-str v))
-                                  {:param name}))]
+                                  {:param name}))
+        v (case type
+            "integer" (cond (integer? v) (long v)
+                            (and (number? v) (== v (Math/rint (double v)))) (long v)
+                            :else (fail))
+            "number" (if (number? v) (double v) (fail))
+            "boolean" (if (boolean? v) v (fail))
+            (if (string? v) v (fail)))]
     (when (and (seq choices) (not (some #{v} choices)))
       (throw (bad-request (str "param " name " must be one of " (str/join ", " choices) ", got " (pr-str v))
                           {:param name :choices choices})))
-    (case type
-      "integer" (cond (integer? v) (long v)
-                      (and (number? v) (== v (Math/rint (double v)))) (long v)
-                      :else (fail))
-      "number" (if (number? v) (double v) (fail))
-      "boolean" (if (boolean? v) v (fail))
-      (if (string? v) v (fail)))))
+    (when (and (some? min) (< v min))
+      (throw (bad-request (str "param " name " must be >= " min ", got " v) {:param name})))
+    (when (and (some? max) (> v max))
+      (throw (bad-request (str "param " name " must be <= " max ", got " v) {:param name})))
+    v))
 
 (def rebalance-periods #{"weekly" "monthly" "quarterly" "yearly"})
 
@@ -95,11 +103,22 @@
       (let [total (reduce + (map double (vals w)))]
         (into (sorted-map) (for [[k v] w] [k (round12 (/ (double v) total))]))))))
 
+(defn- resolve-universe
+  "Universe name -> {:symbols :membership} with tickers canonical for `source`."
+  [catalog source name]
+  (let [u (or (catalog/universe catalog name)
+              (throw (bad-request (str "unknown universe " (pr-str name)) {:universe name})))
+        members (map #(update % :symbol (partial canonical-symbol source)) (:members u))]
+    {:symbols (vec (distinct (map :symbol members)))
+     :membership (universes/membership members)}))
+
 (defn normalize
   "Validate a request and fill every default so equivalent requests are equal.
   Tickers are canonicalized (upper-cased, default-source prefix dropped) and sorted,
-  so a portfolio's identity doesn't depend on the order its tickers were given in."
-  [{:keys [engine sources]} {:keys [strategy symbols source interval start end params offline weights rebalance]}]
+  so a portfolio's identity doesn't depend on the order its tickers were given in.
+  A `universe` name resolves to its tickers plus point-in-time membership."
+  [{:keys [engine sources catalog]}
+   {:keys [strategy symbols universe source interval start end params offline weights rebalance missing_data]}]
   (let [desc (or (some #(when (= strategy (:name %)) %) (engine/strategies engine))
                  (throw (bad-request (str "unknown strategy " (pr-str strategy))
                                      {:available (mapv :name (engine/strategies engine))})))
@@ -108,8 +127,14 @@
         params (update-keys (or params {}) name)
         known (set (map :name (:params desc)))
         unknown (remove known (keys params))
-        syms (mapv #(canonical-symbol source %) symbols)
-        rebalance (not-empty rebalance)]
+        universe (not-empty universe)
+        _ (when (and universe (seq symbols))
+            (throw (bad-request "give either tickers or a universe, not both" {})))
+        {:keys [membership] :as u} (when universe (resolve-universe catalog source universe))
+        syms (if u (:symbols u) (mapv #(canonical-symbol source %) symbols))
+        rebalance (not-empty rebalance)
+        missing-data (or (not-empty missing_data) "error")
+        allocation? (= "allocation" (:kind desc))]
     (when (seq unknown)
       (throw (bad-request (str "unknown params " (vec unknown) " for " strategy "; accepted: " (sort known))
                           {:unknown unknown})))
@@ -121,6 +146,10 @@
     (when (and rebalance (not (rebalance-periods rebalance)))
       (throw (bad-request (str "unknown rebalance " (pr-str rebalance) "; use one of " (sort rebalance-periods))
                           {})))
+    (when-not (#{"error" "exclude"} missing-data)
+      (throw (bad-request "missing_data must be error or exclude" {})))
+    (when (and allocation? (seq weights))
+      (throw (bad-request (str strategy " sets its own weights; omit weights") {})))
     (when-not offline
       (doseq [src (distinct (map #(first (parse-symbol source %)) syms))]
         (when-not (contains? sources src)
@@ -128,18 +157,20 @@
       (when-not (contains? bars/intervals interval)
         (throw (bad-request (str "unknown interval " (pr-str interval)) {:available (keys bars/intervals)}))))
     (let [syms (vec (sort syms))]
-      {:strategy strategy
-       :symbols syms
-       :source source
-       :interval interval
-       :start (canonical-time start)
-       :end (canonical-time end)
-       :offline (boolean offline)
-       :weights (normalize-weights source syms weights)
-       :rebalance rebalance
-       :params (into (sorted-map)
-                     (for [p (:params desc)]
-                       [(:name p) (coerce-param strategy p (get params (:name p) (:default p)))]))})))
+      (cond-> {:strategy strategy
+               :symbols syms
+               :source source
+               :interval interval
+               :start (canonical-time start)
+               :end (canonical-time end)
+               :offline (boolean offline)
+               :weights (when-not allocation? (normalize-weights source syms weights))
+               :rebalance rebalance
+               :missing_data missing-data
+               :params (into (sorted-map)
+                             (for [p (:params desc)]
+                               [(:name p) (coerce-param strategy p (get params (:name p) (:default p)))]))}
+        universe (assoc :universe universe :membership membership)))))
 
 (defn- canonical-json
   "JSON with map keys sorted at every level, for hashing."
@@ -151,32 +182,65 @@
   (let [d (.digest (MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))]
     (apply str (map #(format "%02x" %) d))))
 
+(defn- engine-call
+  "Call the engine; its validation errors (bad params, lookahead in a plan, …) are 400s."
+  [f]
+  (try (f)
+       (catch clojure.lang.ExceptionInfo e
+         (if (and (= :engine-error (:type (ex-data e)))
+                  (#{"ValueError" "LookaheadError" "FileNotFoundError" "KeyError" "TypeError"}
+                   (:python-type (ex-data e))))
+           (throw (bad-request (ex-message e) {:python-type (:python-type (ex-data e))}))
+           (throw e)))))
+
+(defn- ensure-series!
+  "Ingest series the plan needs that were never stored. Returns true if any were."
+  [{:keys [catalog] :as sys} {:keys [missing_data]} plan]
+  (let [todo (distinct (for [{:keys [source symbol interval]} (:series plan)
+                             :let [series {:source source :symbol symbol :interval interval}]
+                             :when (not (catalog/series catalog series))]
+                         series))]
+    (doseq [{:keys [source symbol interval] :as series} todo]
+      (let [r (etl/ingest! sys series)]
+        (when (and (= "failed" (:status r)) (not= "exclude" missing_data))
+          (throw (bad-request (str "could not ingest " source "/" interval "/" symbol
+                                   "; see dead letters (or set missing_data=exclude)")
+                              {:ingest r})))))
+    (boolean (seq todo))))
+
+(defn- plus-1s [^String ts] (str (.plusSeconds (java.time.LocalDateTime/parse ts) 1)))
+
 (defn- data-fingerprint
-  "Per-symbol fingerprint of the bars the run will read. Ingests a series first if
-  it has never been stored."
-  [{:keys [data-dir catalog] :as sys} {:keys [source interval start end symbols offline]}]
+  "Fingerprint of exactly the bars the run reads (per the engine's plan: warmup
+  included, still-forming bars excluded), keyed ticker or ticker@interval."
+  [{:keys [data-dir]} {:keys [offline start end] :as spec} plan]
   (if offline
     {:synthetic true}
     (into (sorted-map)
-          (for [s symbols
-                :let [[src sym] (parse-symbol source s)
-                      series {:source src :symbol sym :interval interval}]]
-            (do
-              (when-not (catalog/series catalog series)
-                (let [r (etl/ingest! sys series)]
-                  (when (= "failed" (:status r))
-                    (throw (bad-request (str "could not ingest " src "/" interval "/" sym
-                                             "; see dead letters") {:ingest r})))))
-              [s (or (store/fingerprint data-dir series start end)
-                     (throw (bad-request (str "no " src "/" interval " bars for " sym
-                                              " in [" (or start "…") ", " (or end "…") ")")
-                                         {:series series})))])))))
+          (for [{:keys [alias ticker source symbol interval first last missing]} (:series plan)
+                :let [k (if (= "base" alias) ticker (str ticker "@" interval))
+                      series {:source source :symbol symbol :interval interval}]]
+            [k (cond
+                 missing (if (= "exclude" (:missing_data spec))
+                           {:missing true}
+                           (throw (bad-request (str "no stored " source "/" interval " bars for " symbol)
+                                               {:series series})))
+                 (nil? first) (throw (bad-request (str "no " source "/" interval " bars for " symbol
+                                                       " in [" (or start "…") ", " (or end "…") ")")
+                                                  {:series series}))
+                 :else (or (store/fingerprint data-dir series first (some-> last plus-1s))
+                           (throw (bad-request (str "no " source "/" interval " bars for " symbol)
+                                               {:series series}))))]))))
 
 (defn identify
-  "Normalized spec + data fingerprint + engine version -> {:id :spec :data :engine-version}."
+  "Normalized spec + data fingerprint + engine version -> {:id :spec :data :engine-version}.
+  Asks the engine which bars the run reads (warmup, extra intervals), ingests any
+  series never stored, then fingerprints those exact ranges."
   [{:keys [engine] :as sys} request]
   (let [spec (normalize sys request)
-        data (data-fingerprint sys spec)
+        plan* #(engine-call (fn [] (engine/plan engine spec)))
+        plan (let [p (plan*)] (if (and (not (:offline spec)) (ensure-series! sys spec p)) (plan*) p))
+        data (data-fingerprint sys spec plan)
         version (engine/code-version engine)]
     {:id (subs (sha256-hex (canonical-json {:spec spec :data data :engine version})) 0 24)
      :spec spec :data data :engine-version version}))
@@ -221,6 +285,7 @@
         (catalog/backtest-finished! catalog id {:status "done" :metrics (:metrics result)
                                                 :result-bytes bytes :duration-ms (ms)}))
       (catch Throwable e
+        (log/warn (str "backtest " id " failed: " (or (:traceback (ex-data e)) (ex-message e))))
         (catalog/backtest-finished! catalog id {:status "failed" :duration-ms (ms)
                                                 :error (or (ex-message e) (str (class e)))})))))
 
@@ -255,11 +320,13 @@
 
 (defn get-run
   "Registry row, plus the stored result when `result?` and the run is done.
-  `max-points` thins the equity curve (see downsample-equity)."
+  `max-points` thins the equity curve (see downsample-equity). Done runs carry
+  :selection, the selection-bias report over every variant tried on the same data."
   ([sys id] (get-run sys id {}))
   ([{:keys [catalog data-dir]} id {:keys [result? max-points]}]
    (when-let [row (catalog/backtest catalog id)]
      (cond-> row
+       (= "done" (:status row)) (assoc :selection (selection/for-run catalog row))
        (and result? (= "done" (:status row)))
        (assoc :result (cond-> (read-result data-dir id)
                         max-points (update :equity downsample-equity max-points)))))))

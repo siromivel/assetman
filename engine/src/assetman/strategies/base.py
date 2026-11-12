@@ -1,9 +1,4 @@
-"""Helpers shared by strategies.
-
-A registered strategy is `fn(close: DataFrame, **params) -> DataFrame[bool]`: one
-column per asset, True where the strategy wants to be long. It says nothing about
-sizing; `assetman.portfolio` turns positions + weights into orders.
-"""
+"""Small, causal building blocks for strategies (all operate on DataFrames)."""
 
 from __future__ import annotations
 
@@ -11,15 +6,38 @@ import numpy as np
 import pandas as pd
 
 
-def position_from_signals(close: pd.DataFrame, entries, exits) -> pd.DataFrame:
+def position_from_signals(entries: pd.DataFrame, exits: pd.DataFrame) -> pd.DataFrame:
     """Entry/exit events -> held-position mask (long from an entry until the next exit).
 
-    Matches vbt.Portfolio.from_signals semantics: entries while long and exits while
-    flat are ignored. `entries`/`exits` may carry indicator column levels; they are
-    aligned to `close` by position.
+    Matches vbt.Portfolio.from_signals: entries while long and exits while flat are
+    ignored; an entry and exit on the same bar keeps the current state.
     """
-    e = np.asarray(entries, dtype=bool).reshape(close.shape)
-    x = np.asarray(exits, dtype=bool).reshape(close.shape)
-    state = np.where(e, 1.0, np.where(x, 0.0, np.nan))
-    held = pd.DataFrame(state, index=close.index, columns=close.columns).ffill().fillna(0.0)
-    return held.astype(bool)
+    e = entries.fillna(False).astype(bool)
+    x = exits.fillna(False).astype(bool)
+    state = pd.DataFrame(np.nan, index=e.index, columns=e.columns)
+    state = state.mask(x & ~e, 0.0).mask(e & ~x, 1.0)
+    return state.ffill().fillna(0.0).astype(bool)
+
+
+def crossed_above(a: pd.DataFrame, b: pd.DataFrame) -> pd.DataFrame:
+    return (a > b) & (a.shift(1) <= b.shift(1))
+
+
+def crossed_below(a: pd.DataFrame, b: pd.DataFrame) -> pd.DataFrame:
+    return (a < b) & (a.shift(1) >= b.shift(1))
+
+
+def moving_average(x: pd.DataFrame, window: int, kind: str = "sma") -> pd.DataFrame:
+    if kind == "ema":
+        # adjust=False is the recursive (causal) form; min_periods keeps warmup NaN.
+        return x.ewm(span=window, adjust=False, min_periods=window).mean()
+    return x.rolling(window).mean()
+
+
+def rsi(close: pd.DataFrame, window: int) -> pd.DataFrame:
+    """Wilder's RSI (recursive smoothing; causal)."""
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / window, adjust=False, min_periods=window).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / window, adjust=False, min_periods=window).mean()
+    rs = gain / loss
+    return 100 - 100 / (1 + rs)

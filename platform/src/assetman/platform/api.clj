@@ -8,7 +8,8 @@
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
             [assetman.platform.mcp :as mcp]
-            [assetman.platform.schemas :refer [BacktestRequest IngestRequest RunFilters]]
+            [assetman.platform.schemas :refer [BacktestRequest IngestRequest RunFilters UniverseRequest]]
+            [assetman.platform.universes :as universes]
             [assetman.platform.web :as web]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
@@ -83,6 +84,32 @@
                                            :description "thin the equity curve to about this many points"}
                                   [:int {:min 10}]]]}
             :handler (partial get-backtest sys)}}]
+
+    ["/universes"
+     {:get {:summary "Point-in-time universes (names, member counts)"
+            :tags #{"universes"}
+            :handler (fn [_] (ok (universes/list-universes sys)))}}]
+
+    ["/universes/:name"
+     {:parameters {:path [:map [:name :string]]}
+      :get {:summary "One universe with its members and their membership dates"
+            :tags #{"universes"}
+            :handler (fn [{{{:keys [name]} :path} :parameters}]
+                       (if-let [u (universes/get-universe sys name)]
+                         (ok u)
+                         {:status 404 :body {:error (str "no universe " name)}}))}
+      :put {:summary "Create or replace a universe"
+            :description "Members: [{symbol, from?, to?}], to exclusive, null = still a member."
+            :tags #{"universes"}
+            :parameters {:body UniverseRequest}
+            :handler (fn [{{{:keys [name]} :path b :body} :parameters}]
+                       (ok (universes/put! sys (assoc b :name name))))}
+      :delete {:summary "Delete a universe (runs that used it keep their stored membership)"
+               :tags #{"universes"}
+               :handler (fn [{{{:keys [name]} :path} :parameters}]
+                          (if (universes/delete! sys name)
+                            {:status 204 :body nil}
+                            {:status 404 :body {:error (str "no universe " name)}}))}}]
 
     ["/series"
      {:get {:summary "Stored market-data series and their coverage"

@@ -40,7 +40,13 @@
       created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, duration_ms INTEGER,
       requests INTEGER NOT NULL DEFAULT 1, last_requested_at TEXT NOT NULL,
       worker TEXT)                               -- pid@host executing a queued/running run"
-   "CREATE INDEX IF NOT EXISTS backtests_recent ON backtests (last_requested_at)"])
+   "CREATE INDEX IF NOT EXISTS backtests_recent ON backtests (last_requested_at)"
+   "CREATE INDEX IF NOT EXISTS backtests_family ON backtests (strategy, interval, symbols)"
+   ;; Point-in-time universes: members with the dates they joined/left (JSON array of
+   ;; {symbol, from, to}; to exclusive, null = still a member).
+   "CREATE TABLE IF NOT EXISTS universes (
+      name TEXT PRIMARY KEY, description TEXT, members TEXT NOT NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"])
 
 (defn- now [] (str (Instant/now)))
 
@@ -132,6 +138,38 @@
           (jdbc/execute! ds (into [(str "SELECT * FROM backtests" where
                                         " ORDER BY last_requested_at DESC LIMIT ?")]
                                   (concat (mapcat rest clauses) [limit])) opts))))
+
+(defn backtest-family
+  "Finished runs of the same strategy on the same tickers, interval and source: the
+  variants tried on this data (any params, ranges, weights). For selection-bias stats."
+  [ds {:keys [strategy symbols interval source]}]
+  (mapv decode-backtest
+        (jdbc/execute! ds ["SELECT id, metrics, spec FROM backtests
+                            WHERE strategy=? AND symbols=? AND interval=? AND source=? AND status='done'"
+                           strategy (json/write-value-as-string symbols) interval source] opts)))
+
+;; ── universes ────────────────────────────────────────────────────────────────
+
+(defn- decode-universe [row]
+  (some-> row (update :members #(json/read-value % json/keyword-keys-object-mapper))))
+
+(defn universe [ds name]
+  (decode-universe (jdbc/execute-one! ds ["SELECT * FROM universes WHERE name=?" name] opts)))
+
+(defn universes [ds]
+  (mapv decode-universe (jdbc/execute! ds ["SELECT * FROM universes ORDER BY name"] opts)))
+
+(defn put-universe! [ds {:keys [name description members]}]
+  (let [ts (now)]
+    (jdbc/execute! ds ["INSERT INTO universes (name, description, members, created_at, updated_at)
+                        VALUES (?,?,?,?,?)
+                        ON CONFLICT(name) DO UPDATE SET description=excluded.description,
+                          members=excluded.members, updated_at=excluded.updated_at"
+                       name description (json/write-value-as-string members) ts ts])
+    (universe ds name)))
+
+(defn delete-universe! [ds name]
+  (pos? (:next.jdbc/update-count (jdbc/execute-one! ds ["DELETE FROM universes WHERE name=?" name]))))
 
 (def this-worker
   (str (.pid (ProcessHandle/current)) "@" (.getHostName (java.net.InetAddress/getLocalHost))))

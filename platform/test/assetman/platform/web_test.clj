@@ -57,6 +57,20 @@
         (is (str/includes? (body r) "give every ticker a weight")))
       (let [r (submit app {"strategy" "ma_crossover" "symbols" "SPY, QQQ" "mode" "separate"})]
         (is (str/starts-with? (get-in r [:headers "Location"]) "/runs?ids="))))
+    (testing "results show the bias checks"
+      (let [loc (get-in (submit app {"strategy" "ma_crossover" "symbols" "QQQ"}) [:headers "Location"])
+            page (body (app (mock/request :get loc)))]
+        (is (str/includes? page "Bias checks"))
+        (is (str/includes? page "No lookahead"))
+        (is (str/includes? page "Hand-picked tickers"))
+        (is (str/includes? page "variant"))))
+    (testing "universes can be defined on the data page and picked on the form"
+      (let [r (app (-> (mock/request :post "/data/universes" {"name" "pair" "members" "symbol,from,to\nSPY,,\nQQQ,2024-01-05,"})
+                       (mock/header "host" "localhost")))]
+        (is (= 303 (:status r))))
+      (is (str/includes? (body (app (mock/request :get "/"))) "<option value=\"pair\">pair (2)</option>"))
+      (let [loc (get-in (submit app {"strategy" "ma_crossover" "universe" "pair"}) [:headers "Location"])]
+        (is (str/includes? (body (app (mock/request :get loc))) "Point-in-time universe"))))
     (is (= 404 (:status (app (mock/request :get "/runs/nope")))))
     (is (str/includes? (body (app (mock/request :get "/data"))) "SPY"))
     (is (= 200 (:status (app (mock/request :get "/static/app.js")))))))

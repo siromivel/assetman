@@ -15,11 +15,13 @@ Hybrid monorepo:
 The platform talks to the engine only through **one small contract**:
 
 ```
-describe_strategies() -> [{name, doc, params: [{name, type, default}]}]
+describe_strategies() -> [{name, kind, doc, params: [{name, type, default, doc?, min?, max?, choices?}]}]
 code_version()        -> str
+plan(spec)            -> {series: [{alias, ticker, source, symbol, interval, first, last, warmup_*, missing}]}
 run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values, benchmark},
-                          assets: [{symbol, weight, pnl, contribution_pct, …}], trades}
-spec = {strategy, symbols, source?, interval?, start?, end?, weights?, rebalance?, params?, offline?, data_dir?}
+                          assets: [...], trades: [...], bias: {lookahead, warmup, coverage, survivorship}}
+spec = {strategy, symbols, source?, interval?, start?, end?, weights?, rebalance?, membership?,
+        missing_data?, params?, offline?, data_dir?}
 ```
 
 - Python: `assetman.api` (`engine/src/assetman/api.py`). Plain, JSON-safe data in and out.
@@ -27,11 +29,84 @@ spec = {strategy, symbols, source?, interval?, start?, end?, weights?, rebalance
   `PythonEngine` embeds CPython via [libpython-clj]. An out-of-process engine (HTTP/Arrow,
   or a future Go/Rust engine) can implement the same protocol.
 
-New strategies go in `engine/src/assetman/strategies/` and get registered in
-`STRATEGIES` in `api.py`. A strategy is `fn(close, **params) -> position mask`: a boolean
-DataFrame, one column per asset, True where it wants to be long. Sizing and allocation
-belong to the portfolio builder (`engine/src/assetman/portfolio.py`), so every strategy
-works on one ticker or many.
+## Strategies
+
+A strategy is a class (`engine/src/assetman/strategy.py`). It declares typed, documented
+parameters and implements a vectorized `target(data)`:
+
+```python
+from assetman.strategy import Param, Strategy
+
+class MACrossover(Strategy):
+    """Long when the fast moving average crosses above the slow one."""
+    name = "ma_crossover"
+    fast = Param(20, min=1, doc="fast moving-average window (bars)")
+    slow = Param(50, min=2, doc="slow moving-average window (bars)")
+
+    def validate(self):                 # cross-parameter checks
+        if self.fast >= self.slow: raise ValueError("fast must be < slow")
+
+    def warmup(self):                   # bars of history needed before the start date
+        return self.slow
+
+    def target(self, data):             # True/exposure per asset and bar, from data <= that bar
+        fast = data.close.rolling(self.fast).mean()
+        return fast > data.close.rolling(self.slow).mean()
+```
+
+- **Registration:** subclassing registers the strategy. The UI form, the API/MCP schemas and
+  validation all come from the `Param`s (type, bounds, choices, doc).
+- **Kinds:**
+  - `signal` (default): returns an exposure from 0 to 1 per asset. It runs on each asset's
+    own bars, and the user's weights size it.
+  - `allocation`: returns portfolio weights across all assets at once (e.g. rotation).
+    User weights don't apply.
+- **Data:** `data.open/high/low/close/volume` plus masks:
+  - `available` — the asset traded on this bar;
+  - `member` — it was in the run's universe;
+  - `tradable` — both.
+
+  Other intervals are declared in `series()`, e.g. `{"trend": "1d"}`. Compute on
+  `data.extra("trend")`, then bring the result back with `data.align(frame, "trend")`. That
+  only exposes bars that have already closed.
+- **Built in:** `buy_and_hold`, `ma_crossover`, `donchian_breakout`, `rsi_reversion` (with an
+  optional higher-interval trend filter) and `momentum_rotation` (allocation).
+- **Your own strategies:** put `*.py` files in a directory listed in `$ASSETMAN_STRATEGY_PATH`.
+  They are imported at startup and included in the engine's code version, so editing one
+  produces new run ids.
+- **Portfolio params** every strategy accepts: `init_cash`, `fees`, `slippage`, `execution`,
+  `band` (skip orders that change a weight by less than this), and `target_vol` + `vol_window`
+  (a volatility-targeting overlay).
+
+## Bias protections
+
+The framework enforces these protections itself, so individual strategies can't skip them:
+
+| Bias | Protection |
+| ---- | ---------- |
+| Lookahead | Every run re-evaluates the strategy on data cut off at 4 points and refuses the result if any earlier decision changes, so `shift(-1)`, centred windows and full-sample normalization are caught. Fills happen at the next bar's open. Higher intervals are visible only after their bars close. Bars still forming (today, this week) are excluded. |
+| Warmup | `warmup()` bars before the start are loaded. The run's id fingerprints exactly the bars read, warmup included. Insufficient history is flagged. |
+| Survivorship | Each asset trades only on its own bars; there is no inner join that silently drops dates. An asset whose data ends early is sold at its last close. **Point-in-time universes** (`universe` instead of `symbols`) only hold a ticker while it was a member. Tickers with no data fail the run unless `missing_data=exclude`, and exclusions are reported. Hand-picked ticker lists carry a survivorship note. |
+| Selection (data snooping) | Each result reports the variants of the same strategy tried on the same tickers and data (from the registry), plus the **probabilistic** and **deflated Sharpe ratio** (Bailey & López de Prado), which account for return skew, fat tails, sample length and the number of variants tried. |
+
+Results carry these as `bias` (engine) and `selection` (platform). The web UI shows them in
+a "Bias checks" panel.
+
+### Universes
+
+```sh
+cat > etfs.csv <<CSV
+symbol,from,to
+SPY,,
+EEM,2010-01-01,2022-01-01     # left the universe: `to` is exclusive
+GLD,2015-01-01,
+CSV
+mise run platform -- universe set etfs etfs.csv -d "asset-class ETFs"
+mise run platform -- backtest momentum_rotation --universe etfs --start 2012-01-01
+```
+
+The same operations are at `/api/universes`, in the MCP tools (`list_universes`, `get_universe`,
+`set_universe`) and on the web UI's Data page.
 
 ## Execution model
 
@@ -43,6 +118,7 @@ What a backtest assumes, and the params that control it:
 | `slippage`  | `0.0005`    | 5 bps adverse price move on every fill                                   |
 | `fees`      | `0.001`     | 10 bps of traded value per fill                                          |
 | `init_cash` | `10000`     | starting capital                                                         |
+| `band`      | `0.02`      | skip orders that move an asset's weight by less than this                |
 
 - Prices are split- and dividend-adjusted. Opens are scaled by the same factor as closes.
 - **Annualization** uses the bars actually present (bars per calendar year), so daily
@@ -50,6 +126,8 @@ What a backtest assumes, and the params that control it:
   Durations in the stats are calendar time.
 - **Trades** are whole positions, from entry until fully closed, so rebalancing doesn't
   inflate trade counts or win rate.
+- **Calendars:** each asset trades only on its own bars. A decision made while its market is
+  closed (e.g. Saturday, for a stock in a crypto portfolio) fills at its next open.
 - **Costs matter at high turnover.** Hourly BTC `ma_crossover` makes about 230% with free
   fills and about 28% with 5 bps slippage, because it does roughly 950 round trips.
 
@@ -65,7 +143,7 @@ A run with several tickers is **one portfolio with shared cash**:
   (`weekly`, `monthly`, `quarterly` or `yearly`), held positions are also reset to their
   targets on the first bar of each period. Sells execute before buys within a bar.
 - **Mixed feeds:** `binance:BTCUSDT` overrides the run's default source for one ticker.
-  Bars are aligned on the timestamps every asset has, so crypto weekends drop out next to equities.
+  Each asset keeps its own calendar; valuation carries the last known price.
 - **Benchmark:** buy & hold of the same weights, with no fees and no rebalancing.
 - **Per-asset breakdown:** results list each asset's PnL, its contribution to the total return
   (these add up), trades, time in market, and its own buy & hold return.
@@ -146,6 +224,8 @@ localhost and refuses state-changing requests from other web origins (CSRF / DNS
 | POST   | `/api/backtests`          | submit; 202 + link while running, `wait` (s) to block  |
 | GET    | `/api/backtests`          | past runs (deduplicated); filter strategy/symbol/status |
 | GET    | `/api/backtests/{id}`     | one run + result (`?result=false` for metadata only, `?points=N` to thin the equity curve) |
+| GET    | `/api/universes`          | point-in-time universes                                |
+| GET/PUT/DELETE | `/api/universes/{name}` | one universe (members with from/to dates)      |
 | GET    | `/api/series`             | stored data coverage                                   |
 | POST   | `/api/ingest`             | ingest symbols                                         |
 | GET    | `/api/ingest/runs`        | ingest history                                         |
@@ -160,7 +240,8 @@ curl -s localhost:8080/api/backtests -H 'Content-Type: application/json' \
 ### MCP
 
 Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and thinned equity),
-`list_backtests`, `list_series`, `ingest`, `list_dead_letters`, `retry_dead_letters`.
+`list_backtests`, `list_universes`, `get_universe`, `set_universe`, `list_series`, `ingest`,
+`list_dead_letters`, `retry_dead_letters`. Run results include the bias and selection reports.
 Same services as the API, so runs started by an agent show up in the web UI and vice versa.
 
 - **stdio** (the client launches it): `mise run platform -- mcp`. For Claude Code:
@@ -222,11 +303,14 @@ mise run py:backtest -- SPY QQQ --sweep   # reads the same store
 engine/                 Python package `assetman`
   src/assetman/api.py   engine contract + strategy registry
   src/assetman/data.py  reads the parquet store + synthetic GBM prices
-  src/assetman/portfolio.py  positions + weights → shared-cash portfolio
+  src/assetman/strategy.py   Strategy/Param/Data framework + lookahead check
+  src/assetman/portfolio.py  targets → shared-cash portfolio (calendars, delistings, costs)
   src/assetman/strategies/
 platform/               Clojure project (deps.edn)
   src/assetman/platform/engine.clj   Engine protocol + libpython-clj bridge
   src/assetman/platform/backtests.clj  run registry (dedup, worker, result blobs)
+  src/assetman/platform/selection.clj  probabilistic / deflated Sharpe over tried variants
+  src/assetman/platform/universes.clj  point-in-time universes
   src/assetman/platform/api.clj      HTTP server: JSON API (reitit + malli + OpenAPI), mounts UI + MCP
   src/assetman/platform/web.clj      web UI (server-rendered hiccup)
   src/assetman/platform/mcp.clj      MCP server (JSON-RPC; stdio + HTTP)

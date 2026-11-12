@@ -2,20 +2,36 @@
 
 The functions here are the single boundary other runtimes (the Clojure platform
 via libpython-clj, a future HTTP/Arrow worker, a Go/Rust engine) call into. They
-take plain data and return plain, JSON-safe data — no pandas/vectorbt objects
+take plain data and return plain, JSON-safe data: no pandas/vectorbt objects
 leak out.
 
-  describe_strategies() -> [{name, doc, params: [{name, type, default}]}]
-  code_version()        -> str   hash of engine source + key library versions
-  run_backtest(spec)    -> {spec, metrics, stats, equity{index, values, benchmark}, assets, trades}
+  describe_strategies() -> [{name, kind, doc,
+                             params: [{name, type, default, doc?, min?, max?, choices?}]}]
+  code_version()        -> str   hash of engine + user strategy source and key library versions
+  plan(spec)            -> {series: [...]}  the exact bars a run will read (for identity/ingest)
+  run_backtest(spec)    -> {spec, metrics, stats, equity, assets, trades, bias}
+
+spec keys:
+  strategy     str              registered strategy name (required)
+  symbols      list[str]        tickers; 'source:TICKER' overrides `source`
+  source       str              default data source (default "yahoo")
+  interval     str              base bar interval (default "1d")
+  start/end    str | None       ISO dates/instants, [start, end)
+  weights      dict | None      ticker -> weight for signal strategies (normalized; default equal)
+  rebalance    str | None       weekly | monthly | quarterly | yearly
+  membership   dict | None      point-in-time universe: ticker -> [[from, to|None], ...]
+                                (to exclusive); a ticker is only held while a member
+  missing_data str              "error" (default) | "exclude": tickers with no stored data
+  params       dict             strategy params + portfolio params (see describe_strategies)
+  offline      bool             synthetic prices instead of the store
+  data_dir     str | None       store root (default $ASSETMAN_DATA_DIR or ./data)
 """
 
 from __future__ import annotations
 
 import hashlib
-import inspect
 import math
-from collections.abc import Callable
+from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -25,97 +41,67 @@ import pandas as pd
 import vectorbt as vbt
 
 from assetman import portfolio
-from assetman.data import load_open_close, synthetic_prices
-from assetman.strategies import buy_and_hold, ma_crossover_position
+from assetman.data import DURATION, bar_times, load_ohlcv, synthetic_ohlcv
+from assetman.strategies import load_plugins, plugin_files
+from assetman.strategy import Data, Strategy, check_lookahead, evaluate
 
-# name -> fn(close: DataFrame, **params) -> held-position mask (see strategies/base.py)
-STRATEGIES: dict[str, Callable[..., pd.DataFrame]] = {
-    "buy_and_hold": buy_and_hold,
-    "ma_crossover": ma_crossover_position,
-}
+load_plugins()
 
-# Portfolio settings every strategy accepts (forwarded to the portfolio builder).
-COMMON_PARAMS: dict[str, Any] = {
-    "init_cash": 10_000.0,
-    "fees": 0.001,  # fraction of traded value, per fill
-    "slippage": 0.0005,  # fraction of price, always adverse
-    "execution": "next_open",  # or "close"; see assetman.portfolio
-}
-
-# Allowed values for string params (exposed as `choices` in describe_strategies).
-PARAM_CHOICES: dict[str, list[str]] = {"execution": list(portfolio.EXECUTION)}
-
-# Supported intervals -> nominal pandas frequency (a fallback; stats annualize from the bars).
+# Supported intervals -> nominal frequency (a fallback; stats annualize from the bars).
 FREQ = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h", "1d": "1D", "1wk": "7D"}
 
-_TYPES = {bool: "boolean", int: "integer", float: "number", str: "string"}
+
+def strategies() -> dict[str, type[Strategy]]:
+    load_plugins()
+    return dict(sorted(Strategy.registry.items()))
 
 
 def list_strategies() -> list[str]:
-    return sorted(STRATEGIES)
-
-
-def _strategy_defaults(fn: Callable) -> dict[str, Any]:
-    params = list(inspect.signature(fn).parameters.values())[1:]  # skip close
-    return {
-        p.name: p.default
-        for p in params
-        if p.kind is p.POSITIONAL_OR_KEYWORD or p.kind is p.KEYWORD_ONLY
-    }
-
-
-def _param_defaults(name: str) -> dict[str, Any]:
-    return _strategy_defaults(STRATEGIES[name]) | COMMON_PARAMS
+    return list(strategies())
 
 
 def describe_strategies() -> list[dict[str, Any]]:
     out = []
-    for name in list_strategies():
-        fn = STRATEGIES[name]
-        params = [
-            {"name": k, "type": _TYPES.get(type(v), "string"), "default": v}
-            | ({"choices": PARAM_CHOICES[k]} if k in PARAM_CHOICES else {})
-            for k, v in _param_defaults(name).items()
-        ]
-        doc = inspect.getdoc(fn) or ""
-        out.append({"name": name, "doc": doc.split("\n\n")[0], "params": params})
+    for cls in strategies().values():
+        d = cls.describe()
+        d["params"] = d["params"] + [p.describe() for p in portfolio.PARAMS.values()]
+        out.append(d)
     return out
 
 
 def code_version() -> str:
-    """Changes whenever engine code or the numeric stack changes — part of run dedup keys."""
+    """Changes whenever engine code, user strategies or the numeric stack change:
+    part of run dedup keys."""
     h = hashlib.sha256()
     pkg = Path(__file__).parent
     for p in sorted(pkg.rglob("*.py")):
         h.update(str(p.relative_to(pkg)).encode())
+        h.update(p.read_bytes())
+    for p in plugin_files():
+        h.update(b"plugin:" + p.name.encode())
         h.update(p.read_bytes())
     for lib in ("vectorbt", "numba", "numpy", "pandas"):
         h.update(f"{lib}=={version(lib)}".encode())
     return h.hexdigest()[:16]
 
 
+def make_strategy(name: str, params: dict[str, Any] | None) -> tuple[Strategy, dict[str, Any]]:
+    """Instantiate a strategy and resolve portfolio params; reject unknown keys."""
+    reg = strategies()
+    if name not in reg:
+        raise ValueError(f"unknown strategy {name!r}; available: {list(reg)}")
+    params = dict(params or {})
+    pf_params = {
+        k: p.coerce(params.pop(k)) if k in params else p.default
+        for k, p in portfolio.PARAMS.items()
+    }
+    return reg[name](**params), pf_params
+
+
 def resolve_params(name: str, params: dict[str, Any] | None) -> dict[str, Any]:
-    """Fill defaults, reject unknown keys, coerce to the default's type."""
-    defaults = _param_defaults(name)
-    params = params or {}
-    unknown = sorted(set(params) - set(defaults))
-    if unknown:
-        raise ValueError(f"unknown params for {name}: {unknown}; accepted: {sorted(defaults)}")
-    out = {}
-    for k, default in defaults.items():
-        v = params.get(k, default)
-        if isinstance(default, bool):
-            v = bool(v)
-        elif isinstance(default, int):
-            if isinstance(v, float) and not v.is_integer():
-                raise ValueError(f"param {k} must be an integer, got {v}")
-            v = int(v)
-        elif isinstance(default, float):
-            v = float(v)
-        if k in PARAM_CHOICES and v not in PARAM_CHOICES[k]:
-            raise ValueError(f"param {k} must be one of {PARAM_CHOICES[k]}, got {v!r}")
-        out[k] = v
-    return out
+    """All params (strategy + portfolio) with defaults filled and types coerced."""
+    strat, pf_params = make_strategy(name, params)
+    return strat.params | pf_params
 
 
 def parse_symbol(symbol: str, default_source: str) -> tuple[str, str]:
@@ -124,89 +110,292 @@ def parse_symbol(symbol: str, default_source: str) -> tuple[str, str]:
     return (src, sym) if sep else (default_source, symbol)
 
 
-def _load_prices(
-    spec: dict[str, Any], symbols: list[str], interval: str
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """(open, close), one column per symbol, on the timestamps every symbol has
-    (e.g. crypto weekends drop out next to equities)."""
-    if spec.get("offline"):
-        close = synthetic_prices(symbols=symbols)
-        return close.shift(1).fillna(close), close
-    default_source = spec.get("source") or "yahoo"
-    frames = {}
-    for s in symbols:
-        source, sym = parse_symbol(s, default_source)
-        frames[s] = load_open_close(
-            sym,
-            source=source,
-            interval=interval,
-            start=spec.get("start"),
-            end=spec.get("end"),
-            root=spec.get("data_dir"),
-        )
-    both = pd.concat(frames, axis=1, join="inner").dropna()
-    return both.xs("open", axis=1, level=1), both.xs("close", axis=1, level=1)
+# ── planning: exactly which bars a run reads ────────────────────────────────
 
 
-def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
-    """Run one backtest of a single asset or a portfolio described by `spec`.
+@dataclass
+class SeriesPlan:
+    alias: str  # "base" or a Strategy.series() alias
+    ticker: str  # as given in the spec (may carry a source prefix)
+    source: str
+    symbol: str
+    interval: str
+    first: pd.Timestamp | None  # first bar read, warmup included
+    last: pd.Timestamp | None  # last bar read
+    bars: int
+    warmup_needed: int
+    warmup_available: int
+    missing: bool  # nothing stored for this series
 
-    spec keys:
-      strategy   str               name in STRATEGIES (required)
-      symbols    list[str]         one or more tickers; 'source:TICKER' overrides `source`
-      source     str               default data source (default "yahoo")
-      interval   str               bar interval (default "1d")
-      start/end  str | None        ISO dates, [start, end)
-      weights    dict | None       symbol -> weight (normalized; default equal)
-      rebalance  str | None        weekly | monthly | quarterly | yearly (default none)
-      params     dict              strategy + portfolio params (see describe_strategies)
-      offline    bool              synthetic GBM prices instead of the store
-      data_dir   str | None        store root (default $ASSETMAN_DATA_DIR or ./data)
-    """
-    name = spec["strategy"]
-    if name not in STRATEGIES:
-        raise ValueError(f"unknown strategy {name!r}; available: {list_strategies()}")
-    symbols = list(spec.get("symbols") or ["SPY"])
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "alias": self.alias,
+            "ticker": self.ticker,
+            "source": self.source,
+            "symbol": self.symbol,
+            "interval": self.interval,
+            "first": self.first.isoformat() if self.first is not None else None,
+            "last": self.last.isoformat() if self.last is not None else None,
+            "bars": self.bars,
+            "warmup_needed": self.warmup_needed,
+            "warmup_available": self.warmup_available,
+            "missing": self.missing,
+        }
+
+
+def _ts(x: str | None) -> pd.Timestamp | None:
+    if x is None:
+        return None
+    t = pd.Timestamp(x)
+    return t.tz_convert(None) if t.tz is not None else t
+
+
+def _spec_basics(spec: dict[str, Any]):
+    symbols = list(spec.get("symbols") or [])
+    if not symbols:
+        raise ValueError("at least one symbol is required")
     if len(set(symbols)) != len(symbols):
         raise ValueError(f"duplicate symbols: {symbols}")
     interval = spec.get("interval") or "1d"
     if interval not in FREQ:
         raise ValueError(f"unknown interval {interval!r}; available: {list(FREQ)}")
-    params = resolve_params(name, spec.get("params"))
-    weights = portfolio.normalize_weights(symbols, spec.get("weights"))
-    rebalance = spec.get("rebalance")
+    return symbols, interval
 
-    open_, close = _load_prices(spec, symbols, interval)
-    if len(close) < 2:
-        raise ValueError("not enough overlapping price data in the requested range")
 
-    strategy_params = {k: v for k, v in params.items() if k not in COMMON_PARAMS}
-    position = STRATEGIES[name](close, **strategy_params)
+def _times(spec, source, symbol, interval) -> pd.DatetimeIndex:
+    if spec.get("offline"):
+        return synthetic_ohlcv(symbol, interval).index
+    return bar_times(symbol, source, interval, root=spec.get("data_dir"))
+
+
+def _plan(spec: dict[str, Any], strat: Strategy) -> list[SeriesPlan]:
+    symbols, interval = _spec_basics(spec)
+    start, end = _ts(spec.get("start")), _ts(spec.get("end"))
+    default_source = spec.get("source") or "yahoo"
+    warm = strat.warmup_bars()
+    aliases = {"base": interval} | strat.series()
+    for alias, iv in aliases.items():
+        if iv not in DURATION:
+            raise ValueError(f"unknown interval {iv!r} for series {alias!r}")
+        if alias != "base" and DURATION[iv] < DURATION[interval]:
+            raise ValueError(
+                f"series {alias!r} ({iv}) must not be finer than the base interval ({interval})"
+            )
+    plans = []
+    for ticker in symbols:
+        source, symbol = parse_symbol(ticker, default_source)
+        for alias, iv in aliases.items():
+            times = _times(spec, source, symbol, iv)
+            # extra intervals need at least the bar that closed before the run starts
+            needed = warm.get(alias, 0) + (0 if alias == "base" else 1)
+            if len(times) == 0:
+                plans.append(
+                    SeriesPlan(alias, ticker, source, symbol, iv, None, None, 0, needed, 0, True)
+                )
+                continue
+            before_end = times if end is None else times[times < end]
+            pos = 0 if start is None else int(np.searchsorted(times, start, side="left"))
+            first_i = max(0, pos - needed)
+            used = before_end[first_i:]
+            plans.append(
+                SeriesPlan(
+                    alias,
+                    ticker,
+                    source,
+                    symbol,
+                    iv,
+                    used[0] if len(used) else None,
+                    used[-1] if len(used) else None,
+                    len(used),
+                    needed,
+                    pos - first_i,
+                    False,
+                )
+            )
+    return plans
+
+
+def plan(spec: dict[str, Any]) -> dict[str, Any]:
+    """The exact series and bar ranges a run of `spec` would read (warmup included,
+    still-forming bars excluded). The platform fingerprints these ranges for run
+    identity and ingests any series marked missing."""
+    strat, _ = make_strategy(spec["strategy"], spec.get("params"))
+    return {"series": [p.to_json() for p in _plan(spec, strat)]}
+
+
+# ── data ────────────────────────────────────────────────────────────────────
+
+
+def _load(
+    spec, plans: list[SeriesPlan]
+) -> tuple[dict[str, pd.DataFrame], dict[str, dict[str, pd.DataFrame]]]:
+    base: dict[str, pd.DataFrame] = {}
+    extra: dict[str, dict[str, pd.DataFrame]] = {}
+    for p in plans:
+        if p.missing or p.first is None:
+            continue
+        if spec.get("offline"):
+            df = synthetic_ohlcv(p.symbol, p.interval)
+            df = df[(df.index >= p.first) & (df.index <= p.last)]
+        else:
+            df = load_ohlcv(
+                p.symbol, p.source, p.interval, p.first, p.last, root=spec.get("data_dir")
+            )
+        if p.alias == "base":
+            base[p.ticker] = df
+        else:
+            extra.setdefault(p.alias, {})[p.ticker] = df
+    return base, extra
+
+
+def _membership(spec, tickers, index: pd.DatetimeIndex) -> pd.DataFrame | None:
+    membership = spec.get("membership")
+    if not membership:
+        return None
+    member = pd.DataFrame(False, index=index, columns=tickers)
+    for t in tickers:
+        for frm, to in membership.get(t, []):
+            mask = np.ones(len(index), dtype=bool)
+            if frm is not None:
+                mask &= index >= _ts(frm)
+            if to is not None:
+                mask &= index < _ts(to)
+            member.loc[mask, t] = True
+    return member
+
+
+# ── backtest ────────────────────────────────────────────────────────────────
+
+
+def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
+    """Run one backtest of a single asset or a portfolio described by `spec`."""
+    strat, pp = make_strategy(spec["strategy"], spec.get("params"))
+    symbols, interval = _spec_basics(spec)
+    plans = _plan(spec, strat)
+
+    missing = sorted({p.ticker for p in plans if p.missing})
+    excluded: list[str] = []
+    if missing:
+        if spec.get("missing_data", "error") != "exclude":
+            hint = ", ".join(f"{p.source}/{p.interval}/{p.symbol}" for p in plans if p.missing)
+            raise FileNotFoundError(
+                f"no stored bars for {hint}; ingest first, or set missing_data=exclude "
+                "(excluded tickers are reported: dropping them can bias results)"
+            )
+        excluded = missing
+        plans = [p for p in plans if p.ticker not in missing]
+        symbols = [s for s in symbols if s not in missing]
+        if not symbols:
+            raise ValueError("no ticker has stored data")
+
+    base_bars, extra_bars = _load(spec, plans)
+    empty = [s for s in symbols if s not in base_bars or base_bars[s].empty]
+    if empty:
+        raise ValueError(f"no bars in the requested range for {empty}")
+    durations = {p.alias: DURATION[p.interval] for p in plans}
+    extra = {a: (bars, durations[a]) for a, bars in extra_bars.items()}
+    index = pd.DatetimeIndex(sorted(set().union(*(b.index for b in base_bars.values()))), name="ts")
+    data = Data(
+        base_bars, DURATION[interval], extra, index=index, member=_membership(spec, symbols, index)
+    )
+
+    # Strategy targets on all loaded bars (warmup included), checked for lookahead.
+    raw = evaluate(strat, data)
+    lookahead = check_lookahead(strat, data, raw)
+
+    if strat.kind == "signal":
+        weights = portfolio.normalize_weights(symbols, spec.get("weights"))
+        exposure = raw.clip(0.0, 1.0)
+    else:
+        if spec.get("weights"):
+            raise ValueError(f"{strat.name} sets its own weights; omit weights")
+        weights = pd.Series(1.0 / len(symbols), index=symbols)
+        exposure = raw.clip(lower=0.0)
+        exposure = exposure.div(exposure.sum(axis=1).clip(lower=1.0), axis=0)  # no leverage
+    if pp["target_vol"] > 0:
+        scale = pd.DataFrame(
+            {
+                s: portfolio.vol_scale(
+                    base_bars[s]["close"],
+                    pp["target_vol"],
+                    pp["vol_window"],
+                    portfolio.periods_per_year(base_bars[s].index),
+                )
+                .reindex(index)
+                .ffill()
+                for s in symbols
+            }
+        ).fillna(0.0)
+        exposure = exposure * scale
+    target = exposure.mul(weights, axis=1) if strat.kind == "signal" else exposure
+    target = target.where(data.member, 0.0)
+
+    # Simulate only the requested range; warmup bars just feed the strategy.
+    start, end = _ts(spec.get("start")), _ts(spec.get("end"))
+    run = np.ones(len(index), dtype=bool)
+    if start is not None:
+        run &= index >= start
+    if end is not None:
+        run &= index < end
+    if run.sum() < 2:
+        raise ValueError("fewer than 2 bars in the requested range")
+    ri = index[run]
+    close = data.close.where(data.available).loc[ri]
+    available = data.available.loc[ri]
     pf = portfolio.simulate(
         close,
-        position,
-        weights,
-        open=open_,
-        execution=params["execution"],
-        rebalance=rebalance,
-        init_cash=params["init_cash"],
-        fees=params["fees"],
-        slippage=params["slippage"],
-        freq=portfolio.bar_freq(close.index, fallback=FREQ[interval]),
+        target.loc[ri],
+        open=data.open.loc[ri],
+        available=available,
+        execution=pp["execution"],
+        rebalance=spec.get("rebalance"),
+        band=pp["band"],
+        init_cash=pp["init_cash"],
+        fees=pp["fees"],
+        slippage=pp["slippage"],
+        freq=portfolio.bar_freq(ri, fallback=FREQ[interval]),
+    )
+    # Benchmark: buy & hold of the same weights (members only), no costs, no rebalancing.
+    bench_pf = portfolio.simulate(
+        close,
+        pd.DataFrame(1.0, index=ri, columns=symbols)
+        .mul(weights, axis=1)
+        .where(data.member.loc[ri], 0.0),
+        available=available,
+        execution="close",
+        band=1.0,
+        init_cash=pp["init_cash"],
+        fees=0.0,
+        slippage=0.0,
+        freq=portfolio.bar_freq(ri, fallback=FREQ[interval]),
     )
     equity = pf.value()
-    benchmark = portfolio.benchmark_value(close, weights, params["init_cash"])
+    benchmark = bench_pf.value()
     stats = pf.stats()
-    bench_return = (benchmark.iloc[-1] / benchmark.iloc[0] - 1) * 100
+    bench_return = (benchmark.iloc[-1] / pp["init_cash"] - 1) * 100
     if "Benchmark Return [%]" in stats.index:
         stats["Benchmark Return [%]"] = bench_return
+    rets = pf.returns()
+
+    params = strat.params | pp
     return _to_jsonable(
         {
-            "spec": spec | {"params": params, "weights": weights.to_dict(), "rebalance": rebalance},
+            "spec": spec
+            | {
+                "symbols": symbols,
+                "params": params,
+                "weights": weights.to_dict() if strat.kind == "signal" else None,
+                "rebalance": spec.get("rebalance"),
+            },
             "metrics": _metrics(stats)
             | {
                 "benchmark_return_pct": bench_return,
-                "periods_per_year": portfolio.periods_per_year(close.index),
+                "periods_per_year": portfolio.periods_per_year(ri),
+                # per-bar Sharpe and return moments, for probabilistic/deflated Sharpe
+                "sr_period": _sr(rets),
+                "skew": float(rets.skew()) if len(rets) > 2 else None,
+                "kurtosis": float(rets.kurt()) + 3.0 if len(rets) > 3 else None,
+                "n_obs": int(len(rets)),
             },
             "stats": [{"name": k, "value": v} for k, v in stats.items()],
             "equity": {
@@ -214,32 +403,58 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
                 "values": equity.tolist(),
                 "benchmark": benchmark.tolist(),
             },
-            "assets": _assets(pf, close, position, weights, params["init_cash"]),
+            "assets": _assets(pf, close, available, target.loc[ri], weights, pp["init_cash"]),
             "trades": _trades(pf),
+            "bias": _bias(spec, plans, lookahead, available, excluded, strat),
         }
     )
 
 
-def _assets(pf, close, position, weights, init_cash) -> list[dict[str, Any]]:
-    """Per-asset breakdown of the portfolio."""
-    trades = pf.trades.records_readable
-    out = []
-    for sym in close.columns:
-        t = trades[trades["Column"] == sym]
-        pnl = float(t["PnL"].sum()) if len(t) else 0.0
-        out.append(
+def _sr(rets: pd.Series) -> float | None:
+    sd = rets.std()
+    return float(rets.mean() / sd) if len(rets) > 1 and sd > 0 else None
+
+
+def _bias(spec, plans, lookahead, available, excluded, strat) -> dict[str, Any]:
+    run_end = available.index[-1]
+    coverage = []
+    for t in available.columns:
+        rows = available.index[available[t].to_numpy()]
+        coverage.append(
             {
-                "symbol": sym,
-                "weight": float(weights[sym]),
-                "trades": len(t),
-                "pnl": pnl,
-                "contribution_pct": pnl / init_cash * 100,
-                "win_rate_pct": float((t["PnL"] > 0).mean() * 100) if len(t) else None,
-                "exposure_pct": float(position[sym].mean() * 100),
-                "buy_hold_return_pct": float((close[sym].iloc[-1] / close[sym].iloc[0] - 1) * 100),
+                "ticker": t,
+                "first": rows[0].isoformat() if len(rows) else None,
+                "last": rows[-1].isoformat() if len(rows) else None,
+                "bars": int(len(rows)),
+                "ends_early": bool(len(rows) and rows[-1] < run_end),
             }
         )
-    return out
+    warmup = [
+        {
+            "ticker": p.ticker,
+            "series": p.alias,
+            "interval": p.interval,
+            "needed": p.warmup_needed,
+            "available": p.warmup_available,
+            "short": p.warmup_available < p.warmup_needed,
+        }
+        for p in plans
+    ]
+    pit = bool(spec.get("membership"))
+    return {
+        "lookahead": {"passed": True, "checkpoints": lookahead, "strategy_kind": strat.kind},
+        "warmup": warmup,
+        "coverage": coverage,
+        "survivorship": {
+            "point_in_time_universe": pit,
+            "excluded_missing_data": excluded,
+            "note": None
+            if pit
+            else "Tickers were chosen by hand. If they were picked knowing how they turned out "
+            "(e.g. today's index members or winners), results overstate what was achievable; "
+            "use a point-in-time universe.",
+        },
+    }
 
 
 def _metrics(stats: pd.Series) -> dict[str, Any]:
@@ -254,6 +469,34 @@ def _metrics(stats: pd.Series) -> dict[str, Any]:
         "trades": "Total Trades",
     }
     return {k: stats.get(v) for k, v in pick.items()}
+
+
+def _assets(pf, close, available, target, weights, init_cash) -> list[dict[str, Any]]:
+    """Per-asset breakdown of the portfolio."""
+    trades = pf.trades.records_readable
+    out = []
+    for sym in close.columns:
+        t = trades[trades["Column"] == sym]
+        pnl = float(t["PnL"].sum()) if len(t) else 0.0
+        px = close[sym].dropna()
+        avail = available[sym]
+        out.append(
+            {
+                "symbol": sym,
+                "weight": float(weights.get(sym, np.nan)),
+                "trades": len(t),
+                "pnl": pnl,
+                "contribution_pct": pnl / init_cash * 100,
+                "win_rate_pct": float((t["PnL"] > 0).mean() * 100) if len(t) else None,
+                "exposure_pct": float((target[sym][avail] > 0).mean() * 100)
+                if avail.any()
+                else None,
+                "buy_hold_return_pct": float((px.iloc[-1] / px.iloc[0] - 1) * 100)
+                if len(px) > 1
+                else None,
+            }
+        )
+    return out
 
 
 def _trades(pf: vbt.Portfolio) -> list[dict[str, Any]]:
