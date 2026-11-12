@@ -66,3 +66,20 @@
   [:map
    [:description {:optional true} [:maybe :string]]
    [:members [:vector {:min 1} UniverseMember]]])
+
+(def Grid
+  [:or {:description (str "Params to sweep and their values, e.g. {\"fast\": [5, 10, 20], \"slow\": [50, 100]}. "
+                          "Every combination is one backtest (at most 500).")}
+   [:map-of :keyword [:vector {:min 1} [:or number? :string :boolean]]]
+   [:vector {:min 1} [:map [:param :string] [:values [:vector {:min 1} [:or number? :string :boolean]]]]]])
+
+(def SweepRequest
+  (conj BacktestRequest [:grid Grid]))
+
+(def LockboxRequest
+  [:map
+   [:start [:string {:description "First day of the holdout (YYYY-MM-DD); bars from then on are hidden from research"}]]
+   [:force {:optional true
+            :description "Set it even though finished runs already read that data (the holdout is then partly in-sample)"}
+    :boolean]
+   [:note {:optional true} [:maybe :string]]])

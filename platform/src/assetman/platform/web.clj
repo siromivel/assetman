@@ -3,8 +3,9 @@
 
     /              new backtest: strategy, tickers, params
     /runs          past runs (deduplicated registry), filterable
-    /runs/:id      results: metrics, equity vs buy & hold, stats, trades
-    /data          stored series, ingest form, dead letters
+    /runs/:id      results: metrics, equity vs buy & hold, stats, trades, holdout
+    /sweeps        parameter sweeps; /sweeps/:id heatmap + ranked cells
+    /data          stored series, ingest form, universes, lockbox, dead letters
 
   JavaScript is progressive enhancement only (/static/app.js: param fieldset
   switching, interval filtering, the equity chart); every page works without it."
@@ -12,7 +13,9 @@
             [assetman.platform.bars :as bars]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
+            [assetman.platform.lockbox :as lockbox]
             [assetman.platform.source :as source]
+            [assetman.platform.sweeps :as sweeps]
             [assetman.platform.universes :as universes]
             [clojure.set]
             [clojure.string :as str]
@@ -71,7 +74,7 @@
           [d t] (str/split s #"T")]
       (if (or (nil? t) (str/starts-with? t "00:00:00")) d (str d " " (subs t 0 (min 5 (count t))))))))
 
-(def ^:private status-icon {"done" "✓" "failed" "✕" "running" "◔" "queued" "…"})
+(def ^:private status-icon {"done" "✓" "failed" "✕" "running" "◔" "queued" "…" "skipped" "–"})
 
 (defn- status-badge [status]
   [:span.badge {:class status} [:span {:aria-hidden "true"} (status-icon status "?")] " " status])
@@ -109,7 +112,8 @@
     [:header.top
      [:a.brand {:href "/"} "assetman"]
      [:nav
-      (for [[k href label] [[:new "/" "New backtest"] [:runs "/runs" "Runs"] [:data "/data" "Data"]
+      (for [[k href label] [[:new "/" "New backtest"] [:runs "/runs" "Runs"] [:sweeps "/sweeps" "Sweeps"]
+                            [:data "/data" "Data"]
                             [:api "/api-docs" "API"]]]
         [:a {:href href :class (when (= k active) "active")} label])]]
     (into [:main] body)]])
@@ -169,7 +173,8 @@
         common (common-param-names strategies)
         common-params (filter (comp common :name) (:params (first strategies)))
         universes (universes/list-universes sys)
-        selected (or (get values "strategy") (:name (first strategies)))]
+        selected (or (get values "strategy") (:name (first strategies)))
+        lb (:start (backtests/lockbox sys))]
     (layout {:title "New backtest" :active :new}
             [:h1 "New backtest"]
             (error-box error)
@@ -224,7 +229,10 @@
               [:label.field {:for "f-end"}
                [:span.label "End"]
                [:input {:type "date" :name "end" :id "f-end" :value (get values "end")}]
-               [:span.hint "Exclusive; blank = latest"]]]
+               [:span.hint (if lb
+                             [:span "Exclusive; blank = the " [:a {:href "/data#lockbox"} "lockbox"]
+                              " (" (date-part lb) ")"]
+                             "Exclusive; blank = latest")]]]
              (for [{:keys [name doc params kind]} strategies]
                [:fieldset.params {:data-strategy name :hidden (not= name selected)}
                 [:legend "Parameters · " name]
@@ -236,6 +244,17 @@
                [:details.params-common {:open (boolean (some #(str/starts-with? (key %) "c.") (filter (comp not-empty val) values)))}
                 [:summary "Portfolio & execution"]
                 [:div.row (for [p common-params] (param-field :common p values))]])
+             [:details.params-sweep {:open (not (str/blank? (get values "grid")))}
+              [:summary "Parameter sweep"]
+              [:label.field {:for "f-grid"}
+               [:span.label "Values to sweep"]
+               [:textarea {:name "grid" :id "f-grid" :rows 3 :spellcheck "false"
+                           :placeholder "fast=5,10,20\nslow=50:200:50"}
+                (get values "grid")]
+               [:span.hint "One param per line as name=values: a list (5,10,20) or an inclusive range "
+                "(lo:hi:step). Every combination is one backtest, at most " sweeps/max-cells
+                "; sweeping one or two params draws a heatmap. Each combination counts as a variant "
+                "tried, which lowers the deflated Sharpe."]]]
              [:div.actions
               [:button {:type "submit"} "Run backtest"]
               [:span.hint "Missing market data is downloaded on first use. Identical runs return the stored result."]]])))
@@ -290,14 +309,28 @@
               :weights (when (seq weighted) (into {} weighted))
               :rebalance (blank->nil (get form "rebalance")))])))
 
+(defn- submit-runs
+  "Identify (validate) every request before queueing any, so a typo in one ticker
+  doesn't leave half the runs queued."
+  [sys reqs]
+  (let [jobs (mapv #(backtests/identify sys %) reqs)
+        launched (mapv #(backtests/launch! sys %) jobs)]
+    (backtests/await-all launched (when (= 1 (count launched)) 3000))
+    (if (= 1 (count launched))
+      (redirect (str "/runs/" (:id (first launched))))
+      (redirect (str "/runs?" (query-string {:ids (str/join "," (map :id launched))}))))))
+
 (defn- submit-form [sys {:keys [form-params]}]
   (try
     (let [reqs (doall (form->requests sys form-params))
-          ;; validate + identify everything first so a typo doesn't leave half the runs queued
-          runs (mapv #(backtests/submit! sys % {:wait-ms (if (= 1 (count reqs)) 3000 0)}) reqs)]
-      (if (= 1 (count runs))
-        (redirect (str "/runs/" (:id (first runs))))
-        (redirect (str "/runs?" (query-string {:ids (str/join "," (map :id runs))})))))
+          grid (get form-params "grid")]
+      (if-not (str/blank? grid)
+        (do (when (< 1 (count reqs))
+              (throw (ex-info "a sweep runs one portfolio; choose “One portfolio” or a single ticker"
+                              {:type :bad-request})))
+            (redirect (str "/sweeps/" (:id (sweeps/submit! sys (assoc (first reqs) :grid (sweeps/parse-grid grid))
+                                                             {:wait-ms 0})))))
+        (submit-runs sys reqs)))
     (catch clojure.lang.ExceptionInfo e
       (if (= :bad-request (:type (ex-data e)))
         (html-response 400 (new-page sys form-params (ex-message e)))
@@ -312,7 +345,7 @@
                (if-let [u (:universe spec)]
                  (str "universe " u " (" (count (:symbols spec)) ")")
                  (tickers-label spec))]]
-   [:td strategy]
+   [:td strategy (when (:holdout spec) [:span.tag "holdout"])]
    [:td.muted (str source " · " interval)]
    [:td.muted (range-label spec)]
    [:td.muted.small (params-label (:params spec))
@@ -385,7 +418,37 @@
    [:span.sr-only (if ok? "passed: " "warning: ")]
    [:span [:b title] (when (seq detail) (into [:span.muted " — "] detail))]])
 
-(defn- bias-panel [{:keys [lookahead warmup coverage survivorship]} selection]
+(defn- dsr-verdict [dsr]
+  (cond (nil? dsr) ""
+        (>= dsr 0.95) " — likely real"
+        (>= dsr 0.5) " — weak evidence"
+        :else " — indistinguishable from luck"))
+
+(defn- holdout-check [{:keys [period lockbox_start overlaps evaluation evaluations]} spec]
+  (case period
+    "research"
+    (if overlaps
+      (check-row false "Read lockbox data"
+                 (str "made before the lockbox was set, this run read bars from " (date-part lockbox_start)
+                      " on; re-run it for a clean research result"))
+      (check-row true "Holdout untouched"
+                 (if (= (date-part (:end spec)) (date-part lockbox_start))
+                   (str "the run stops where the lockbox starts (" (date-part lockbox_start) ")")
+                   (str "the run stops before " (date-part (:end spec)) "; bars from " (date-part lockbox_start)
+                        " on are reserved"))))
+    "unprotected"
+    (check-row false "No holdout reserved"
+               "every bar is in-sample; reserve a lockbox on the " [:a {:href "/data#lockbox"} "Data page"]
+               " before tuning")
+    "holdout"
+    (if (= 1 evaluation)
+      (check-row true "Out-of-sample" (str "the first evaluation of this holdout ("
+                                           (date-part lockbox_start) " on)"))
+      (check-row false (str "Holdout evaluation " (or evaluation "?") " of " evaluations)
+                 "earlier evaluations saw this data; choosing between them makes the holdout partly in-sample"))
+    nil))
+
+(defn- bias-panel [{:keys [lookahead warmup coverage survivorship]} selection holdout spec]
   (let [short (filter :short warmup)
         early (filter :ends_early coverage)
         excluded (:excluded_missing_data survivorship)
@@ -417,10 +480,8 @@
                    (str trials " variant" (when (> trials 1) "s") " tried on this data")
                    (str "probability the Sharpe is above zero: " (fmt-pct (some-> psr (* 100)))
                         "; after deflating for the variants tried: " (fmt-pct (some-> dsr (* 100)))
-                        (cond (nil? dsr) ""
-                              (>= dsr 0.95) " — likely real"
-                              (>= dsr 0.5) " — weak evidence"
-                              :else " — indistinguishable from luck"))))]]))
+                        (dsr-verdict dsr))))
+      (holdout-check holdout spec)]]))
 
 (defn- tile [label value & [cls sub]]
   [:div.tile
@@ -515,9 +576,50 @@
              [:td.num {:class (signed-class ret)} (if (number? ret) (fmt-pct (* 100 ret)) "–")]
              [:td direction] [:td status]])]]])]))
 
+(def ^:private compare-metrics
+  [[:total_return_pct "Total return" fmt-pct] [:benchmark_return_pct "Buy & hold" fmt-pct]
+   [:sharpe "Sharpe" fmt-num] [:max_drawdown_pct "Max drawdown" fmt-pct] [:trades "Trades" fmt-num]])
+
+(defn- evaluate-form [id]
+  [:form.inline {:method "post" :action (str "/runs/" id "/holdout")
+                 :data-confirm (str "Evaluate this configuration on the holdout? It's recorded, and only the "
+                                    "first evaluation of a holdout is a clean out-of-sample test.")}
+   [:button {:type "submit"} "Evaluate on holdout"]])
+
+(defn- holdout-section
+  "Research run: evaluate it on the lockbox (or link the evaluation). Holdout run:
+  research vs holdout side by side."
+  [id {:keys [period lockbox_start overlaps evaluated research_run research_metrics research_range]} metrics]
+  (case period
+    "research"
+    [:section.card.holdout
+     [:h2 "Holdout"]
+     (cond
+       overlaps [:p.hint "This run read lockbox data, so it can't be tested on it. Re-run it ("
+                 [:i "Edit & re-run"] ") to get a research run that stops before the lockbox."]
+       (seq evaluated) [:p "Evaluated on the holdout: "
+                        (interpose ", " (for [h evaluated] [:a {:href (str "/runs/" h)} [:code h]]))]
+       :else (list [:p.hint (str "Data from " (date-part lockbox_start) " on is reserved. When this is the "
+                                 "configuration you're committing to, test it there once.")]
+                   (evaluate-form id)))]
+    "holdout"
+    [:section.card.holdout
+     [:h2 "Research vs holdout"]
+     [:div.table-wrap
+      [:table
+       [:thead [:tr [:th ""]
+                [:th.num [:a {:href (str "/runs/" research_run)} "Research"]
+                 [:div.hint (range-label research_range)]]
+                [:th.num "Holdout" [:div.hint (str (date-part lockbox_start) " → latest")]]]]
+       [:tbody (for [[k label f] compare-metrics]
+                 [:tr [:th label] [:td.num (f (get research_metrics k))] [:td.num (f (get metrics k))]])]]]
+     [:p.hint "Expect the holdout to be weaker: research numbers carry the optimism of having been chosen. "
+      "A holdout Sharpe near zero or below says the edge didn't survive."]]
+    nil))
+
 (defn- run-page [sys id]
   (if-let [{:keys [status spec result error requests created_at finished_at duration_ms engine_version
-                   data result_bytes selection]}
+                   data result_bytes selection holdout]}
            (backtests/get-run sys id {:result? true :max-points 1500})]
     (let [{:keys [strategy symbols source interval params rebalance universe]} spec
           common (common-param-names (backtests/strategies sys))
@@ -526,7 +628,7 @@
       (layout {:title (str strategy " · " heading) :active :runs
                :refresh (when pending? 2)}
               [:div.title-row
-               [:h1 heading " " [:span.muted "· " strategy]]
+               [:h1 heading " " [:span.muted "· " strategy] (when (:holdout spec) [:span.tag "holdout"])]
                (status-badge status)]
               [:p.subtitle (str/join " · " (remove nil? [(when (and (not universe) (< 1 (count symbols)))
                                                             (tickers-label spec))
@@ -535,7 +637,8 @@
                                                           (when rebalance (str "rebalanced " rebalance))
                                                           (params-label params)]))]
               [:div.actions
-               [:a.button.secondary {:href (rerun-href common spec)} "Edit & re-run"]
+               (when-not (:holdout spec)
+                 [:a.button.secondary {:href (rerun-href common spec)} "Edit & re-run"])
                [:a.button.secondary {:href (str "/api/backtests/" id)} "JSON"]]
               (case status
                 ("queued" "running")
@@ -546,7 +649,8 @@
                 (list
                  (metric-tiles (:metrics result))
                  (execution-note params (:metrics result))
-                 (when (:bias result) (bias-panel (:bias result) selection))
+                 (when (:bias result) (bias-panel (:bias result) selection holdout spec))
+                 (holdout-section id holdout (:metrics result))
                  [:section.card
                   [:h2 "Equity"]
                   [:div#equity-chart.chart {:aria-label "Portfolio value of the strategy and buy & hold over time"}
@@ -585,7 +689,244 @@
                                [:h1 "Run not found"]
                                [:p "No backtest with id " [:code id] ". " [:a {:href "/runs"} "All runs"]]))))
 
+;; ── sweeps ──────────────────────────────────────────────────────────────────
+
+(def ^:private heat-metrics
+  {"sharpe" {:label "Sharpe" :fmt fmt-num}
+   "total_return_pct" {:label "Total return" :fmt fmt-pct}})
+
+(defn- heat-scale
+  "Values straddling zero get a diverging scale (blue above, red below, gray at 0,
+  symmetric so equal distances from 0 look equal). Values all on one side get a
+  one-hue sequential scale over their own range, so the color resolves the
+  differences between cells instead of spending itself on the distance from 0."
+  [vs]
+  (let [vs (filter number? vs)]
+    (when (seq vs)
+      (let [lo (apply min vs) hi (apply max vs)]
+        (cond (and (neg? lo) (pos? hi)) {:mode :diverging :lo (- (max (- lo) hi)) :hi (max (- lo) hi)}
+              (neg? lo) {:mode :negative :lo lo :hi hi}
+              :else {:mode :positive :lo lo :hi hi})))))
+
+(defn- heat-class [v {:keys [mode lo hi]}]
+  (if-not (and (number? v) mode)
+    "hm-none"
+    (let [v (double v)
+          step (fn [t] (min 4 (max 1 (long (Math/ceil (* 4 t))))))
+          span (- hi lo)]
+      (case mode
+        :diverging (let [t (/ (Math/abs v) hi)]
+                     (if (< t 0.05) "hm-0" (str (if (pos? v) "hm-p" "hm-m") (step t))))
+        :positive (str "hm-p" (if (pos? span) (step (max 0.01 (/ (- v lo) span))) 4))
+        ;; all below zero: the most negative is the strongest red
+        :negative (str "hm-m" (if (pos? span) (step (max 0.01 (/ (- hi v) span))) 4))))))
+
+(defn- cell-tip [{:keys [params metrics status error]}]
+  (str/join "\n" (concat [(str/join " " (for [[k v] params] (str (name k) "=" (fmt-compact v))))]
+                         (if (= "done" status)
+                           [(str "Sharpe " (fmt-num (:sharpe metrics)))
+                            (str "Return " (fmt-pct (:total_return_pct metrics)))
+                            (str "Max drawdown " (fmt-pct (:max_drawdown_pct metrics)))
+                            (str "Trades " (fmt-num (:trades metrics)))]
+                           [(str status (some->> error (str ": ")))]))))
+
+(defn- heatmap
+  "Grid of cells colored by `metric` for one or two swept params (rows: the first,
+  columns: the second). Each cell links to its run; values are printed in the
+  cells, and the ranked table below is the same data as text."
+  [{:keys [grid cells best]} metric]
+  (let [{:keys [label] f :fmt} (heat-metrics metric)
+        [rp cp] (map :param grid)
+        k (keyword metric)
+        by (into {} (for [c cells] [[(get-in c [:params (keyword rp)]) (when cp (get-in c [:params (keyword cp)]))] c]))
+        scale (heat-scale (for [c cells :when (= "done" (:status c))] (get-in c [:metrics k])))
+        cols (if cp (:values (second grid)) [nil])
+        labels? (<= (count cells) 80)]
+    [:div.heatmap-wrap
+     (when scale
+       [:div.legend.heat-legend {:aria-hidden "true"}
+        [:span (str label ": ")]
+        [:span (f (:lo scale))]
+        (for [c (case (:mode scale)
+                  :diverging ["hm-m4" "hm-m3" "hm-m2" "hm-m1" "hm-0" "hm-p1" "hm-p2" "hm-p3" "hm-p4"]
+                  :positive ["hm-p1" "hm-p2" "hm-p3" "hm-p4"]
+                  :negative ["hm-m4" "hm-m3" "hm-m2" "hm-m1"])]
+          [:span.swatch {:class c}])
+        [:span (f (:hi scale))]
+        [:span.muted (if (= :diverging (:mode scale)) "· centered on 0 · ★ best Sharpe" "· ★ best Sharpe")]])
+     [:table.heatmap {:aria-label (str label " by " rp (when cp (str " and " cp)))}
+      [:thead [:tr [:th.corner [:span rp] (when cp [:span.muted (str " ↓ · " cp " →")])]
+               (for [c cols] [:th.num (if cp (fmt-compact c) label)])]]
+      [:tbody
+       (for [r (:values (first grid))]
+         [:tr [:th.num (fmt-compact r)]
+          (for [c cols
+                :let [{:keys [run status metrics] :as cell} (by [r c])
+                      v (get metrics k)
+                      best? (and cell (= run (:run best)))]]
+            [:td {:class (str (heat-class (when (= "done" status) v) scale) (when best? " best"))}
+             (when cell
+               [:a {:href (when run (str "/runs/" run)) :data-tip (cell-tip cell)
+                    :aria-label (cell-tip cell) :tabindex (when-not run 0)}
+                (when best? [:span.star {:aria-hidden "true"} "★"])
+                (cond (not= "done" status) [:span.muted (status-icon status "?")]
+                      labels? (f v))])])])]]]))
+
+(defn- sweep-title [{:keys [spec]}]
+  (str (:strategy spec) " · " (or (some->> (:universe spec) (str "universe ")) (str/join ", " (:symbols spec)))))
+
+(defn- sweep-rerun-href [common {:keys [spec grid]}]
+  (str (rerun-href common spec) "&"
+       (query-string {:grid (str/join "\n" (for [{:keys [param values]} grid]
+                                            (str param "=" (str/join "," (map fmt-compact values)))))})))
+
+(defn- sweeps-page [sys]
+  (let [sws (sweeps/list-sweeps sys {:limit 100})]
+    (layout {:title "Sweeps" :active :sweeps :refresh (when (some #(= "running" (:status %)) sws) 3)}
+            [:h1 "Sweeps"]
+            (if (empty? sws)
+              [:p.empty "No sweeps yet. Open " [:i "Parameter sweep"] " on the " [:a {:href "/"} "backtest form"] "."]
+              [:div.table-wrap
+               [:table
+                [:thead [:tr [:th "Status"] [:th "Sweep"] [:th "Data"] [:th "Swept"] [:th.num "Cells"]
+                         [:th "Best (by Sharpe)"] [:th.num "Sharpe"] [:th.num {:title "Deflated Sharpe"} "DSR"]
+                         [:th "Last requested"]]]
+                [:tbody
+                 (for [{:keys [id status counts grid best spec last_requested_at] :as sw} sws]
+                   [:tr
+                    [:td [:a {:href (str "/sweeps/" id)} (status-badge status)]]
+                    [:td [:a {:href (str "/sweeps/" id)} (sweep-title sw)]]
+                    [:td.muted (str (:source spec) " · " (:interval spec))]
+                    [:td.small (str/join " × " (for [{:keys [param values]} grid] (str param " (" (count values) ")")))]
+                    [:td.num (reduce + (vals counts))]
+                    [:td.small (some-> best :params params-label)]
+                    [:td.num (fmt-num (get-in best [:metrics :sharpe]))]
+                    [:td.num (fmt-pct (some-> best :selection :dsr (* 100)))]
+                    [:td.muted.small (fmt-ts last_requested_at)]])]]]))))
+
+(defn- sweep-page [sys id {:keys [query-params]}]
+  (if-let [{:keys [spec grid cells counts status best] :as sw} (sweeps/get-sweep sys id)]
+    (let [metric (if (contains? heat-metrics (get query-params "metric")) (get query-params "metric") "sharpe")
+          common (common-param-names (backtests/strategies sys))
+          n (count cells)
+          done (counts "done" 0)
+          pending? (= "running" status)
+          {:keys [selection holdout]} best
+          ppy (get-in best [:metrics :periods_per_year])]
+      (layout {:title (str "Sweep · " (sweep-title sw)) :active :sweeps :refresh (when pending? 3)}
+              [:div.title-row [:h1 "Sweep " [:span.muted "· " (sweep-title sw)]] (status-badge status)]
+              [:p.subtitle (str/join " · " (remove str/blank?
+                                                   [(:source spec) (:interval spec) (range-label spec)
+                                                    (some->> (:rebalance spec) (str "rebalanced "))
+                                                    (some->> (not-empty (:params spec)) params-label (str "fixed: "))]))]
+              [:div.actions
+               [:a.button.secondary {:href (sweep-rerun-href common sw)} "Edit & re-run"]
+               [:a.button.secondary {:href (str "/api/sweeps/" id)} "JSON"]]
+              (when pending?
+                [:div.card.pending [:p (str done " of " (- n (counts "skipped" 0)) " cells done") (when (pos? (counts "failed" 0))
+                                                                          (str ", " (counts "failed") " failed"))
+                                    ". This page refreshes automatically."]])
+              (when best
+                [:section.card.best
+                 [:h2 "Best by Sharpe"]
+                 [:p [:a {:href (str "/runs/" (:run best))} (params-label (:params best))] " → Sharpe "
+                  [:b (fmt-num (get-in best [:metrics :sharpe]))] ", return "
+                  [:b {:class (signed-class (get-in best [:metrics :total_return_pct]))}
+                   (fmt-pct (get-in best [:metrics :total_return_pct]))]
+                  ", max drawdown " (fmt-pct (get-in best [:metrics :max_drawdown_pct]))]
+                 (when-let [{:keys [trials dsr expected_max_sharpe]} selection]
+                   [:p.hint
+                    (str trials " variants tried on this data. Picking the best of " trials
+                         " variants with no edge at all would show a Sharpe of about "
+                         (fmt-num (when (and expected_max_sharpe ppy) (* expected_max_sharpe (Math/sqrt ppy))))
+                         "; probability the best one's edge is real after deflating for that: "
+                         (fmt-pct (some-> dsr (* 100))) (dsr-verdict dsr) ".")])
+                 (case (:period holdout)
+                   "research" (if (seq (:evaluated holdout))
+                                [:p "Evaluated on the holdout: "
+                                 (interpose ", " (for [h (:evaluated holdout)] [:a {:href (str "/runs/" h)} [:code h]]))]
+                                (evaluate-form (:run best)))
+                   "unprotected" [:p.hint "No holdout is reserved, so there's no out-of-sample test for this pick. "
+                                  [:a {:href "/data#lockbox"} "Reserve a lockbox"] " before tuning."]
+                   nil)])
+              (when (<= 1 (count grid) 2)
+                [:section.card
+                 [:div.title-row
+                  [:h2 (str (:label (heat-metrics metric)) " by " (str/join " and " (map :param grid)))]
+                  [:nav.segmented {:aria-label "Metric"}
+                   (for [[m {:keys [label]}] heat-metrics]
+                     [:a {:href (str "/sweeps/" id "?metric=" m) :class (when (= m metric) "active")
+                          :aria-current (when (= m metric) "true")} label])]]
+                 (heatmap sw metric)])
+              [:section
+               [:h2 "Cells " [:span.muted (str "(" n ", ranked by Sharpe)")]]
+               [:div.table-wrap
+                [:table
+                 [:thead [:tr [:th "Status"] (for [{:keys [param]} grid] [:th.num param])
+                          [:th.num "Sharpe"] [:th.num "Return"] [:th.num "Buy & hold"] [:th.num "Max DD"]
+                          [:th.num "Trades"] [:th "Run"]]]
+                 [:tbody
+                  (for [{:keys [params metrics status run error]}
+                        (sort-by #(- (or (get-in % [:metrics :sharpe]) ##-Inf)) cells)]
+                    [:tr {:class (when (= run (:run best)) "best-row")}
+                     [:td (status-badge status)]
+                     (for [{:keys [param]} grid] [:td.num (fmt-compact (get params (keyword param)))])
+                     [:td.num (fmt-num (:sharpe metrics))]
+                     [:td.num {:class (signed-class (:total_return_pct metrics))} (fmt-pct (:total_return_pct metrics))]
+                     [:td.num.muted (fmt-pct (:benchmark_return_pct metrics))]
+                     [:td.num (fmt-pct (:max_drawdown_pct metrics))]
+                     [:td.num (fmt-num (:trades metrics))]
+                     [:td (when run [:a {:href (str "/runs/" run)} [:code (subs run 0 8)]])
+                      (when error [:span.small.muted (str " " (subs error 0 (min 80 (count error))))])]])]]]]))
+    (html-response 404 (layout {:title "Not found" :active :sweeps}
+                               [:h1 "Sweep not found"]
+                               [:p "No sweep with id " [:code id] ". " [:a {:href "/sweeps"} "All sweeps"]]))))
+
 ;; ── data ────────────────────────────────────────────────────────────────────
+
+(defn- lockbox-section [sys values]
+  (let [{:keys [lockbox evaluations]} (lockbox/status sys)
+        {:keys [start set_at note forced_over_runs]} lockbox]
+    [:section#lockbox
+     [:h2 "Lockbox"]
+     [:p.hint "A holdout period kept away from research: backtests and sweeps stop before it, so once "
+      "you've settled on a configuration you can test it on data it was never tuned on. Only the first "
+      "evaluation is a clean test; each one is recorded."]
+     [:div.card
+      (if lockbox
+        (list
+         [:p "Data from " [:b (date-part start)] " on is the holdout"
+          (when note [:span.muted (str " — " note)]) "."]
+         [:ul.checks
+          (check-row (zero? evaluations)
+                     (case evaluations 0 "Not evaluated yet" 1 "Evaluated once" (str "Evaluated " evaluations " times"))
+                     (if (> evaluations 1)
+                       "only the first evaluation was out-of-sample; later ones were chosen knowing earlier results"
+                       "evaluate a run from its page or a sweep's best cell"))
+          (when (pos? (or forced_over_runs 0))
+            (check-row false "Set over seen data"
+                       (str forced_over_runs " run(s) had already read this period when it was reserved")))]
+         [:p.hint (str "Set " (fmt-ts set_at) ". ")])
+        [:p "No lockbox: every bar is research data, so nothing is left for an out-of-sample test."])
+      [:form {:method "post" :action "/data/lockbox"}
+       [:div.row
+        [:label.field {:for "l-start"} [:span.label (if lockbox "Move the start to" "Holdout starts")]
+         [:input {:type "date" :name "start" :id "l-start" :required true :value (get values "lockbox-start")}]]
+        [:label.field.grow {:for "l-note"} [:span.label "Note"]
+         [:input {:type "text" :name "note" :id "l-note" :value (get values "note")
+                  :placeholder "e.g. last 2 years, untouched since 2025-06"}]]
+        [:div.field
+         [:span.label "Seen data"]
+         [:label.radio {:for "l-force"}
+          [:input {:type "checkbox" :name "force" :id "l-force" :checked (= "on" (get values "force"))}]
+          " Reserve it anyway"]]]
+       [:div.actions [:button {:type "submit"} (if lockbox "Move lockbox" "Reserve holdout")]
+        [:span.hint "Refused if finished runs already read bars from that date on, unless you tick the box. "
+         "A fixed date means newly ingested bars join the holdout."]]]
+      (when lockbox
+        [:form.inline {:method "post" :action "/data/lockbox/clear"
+                       :data-confirm "Remove the lockbox? All data becomes research data."}
+         [:button.secondary {:type "submit"} "Remove lockbox"]])]]))
 
 (defn- data-page [sys {:keys [values results error]}]
   (let [{:keys [catalog]} sys
@@ -621,6 +962,7 @@
                [:span.hint "Blank = source default"]]]
              [:div.actions [:button {:type "submit"} "Ingest"]
               [:span.hint "Incremental: only missing bars are fetched. Large intraday backfills take a while."]]]
+            (lockbox-section sys values)
             [:section#universes
              [:h2 "Universes " [:span.muted (str "(" (count universe-list) ")")]]
              [:p.hint "Point-in-time ticker sets: a backtest on a universe only holds a ticker while it was "
@@ -706,8 +1048,37 @@
                  :get (fn [{{:keys [id]} :path-params}]
                         (let [r (run-page sys id)]
                           (if (map? r) r (html-response 200 r))))}]
+   ["/runs/:id/holdout" {:no-doc true
+                         :post (fn [{{:keys [id]} :path-params}]
+                                 (try (redirect (str "/runs/" (:id (lockbox/evaluate! sys id {:wait-ms 3000}))))
+                                      (catch clojure.lang.ExceptionInfo e
+                                        (if (= :bad-request (:type (ex-data e)))
+                                          (html-response 400 (layout {:title "Can't evaluate" :active :runs}
+                                                                     [:h1 "Can't evaluate on the holdout"]
+                                                                     (error-box (ex-message e))
+                                                                     [:p [:a {:href (str "/runs/" id)} "Back to the run"]]))
+                                          (throw e)))))}]
+   ["/sweeps" {:no-doc true :get (fn [_] (html-response 200 (sweeps-page sys)))}]
+   ["/sweeps/:id" {:no-doc true
+                   :get (fn [{{:keys [id]} :path-params :as req}]
+                          (let [r (sweep-page sys id req)]
+                            (if (map? r) r (html-response 200 r))))}]
    ["/data" {:no-doc true
              :get (fn [_] (html-response 200 (data-page sys {})))}]
+   ["/data/lockbox" {:no-doc true
+                     :post (fn [{:keys [form-params]}]
+                             (try
+                               (lockbox/reserve! sys (get form-params "start")
+                                                 {:force (= "on" (get form-params "force"))
+                                                  :note (not-empty (str/trim (str (get form-params "note"))))})
+                               (redirect "/data#lockbox")
+                               (catch clojure.lang.ExceptionInfo e
+                                 (if (= :bad-request (:type (ex-data e)))
+                                   (html-response 400 (data-page sys {:values (assoc form-params "lockbox-start"
+                                                                                     (get form-params "start"))
+                                                                      :error (ex-message e)}))
+                                   (throw e)))))}]
+   ["/data/lockbox/clear" {:no-doc true :post (fn [_] (lockbox/clear! sys) (redirect "/data#lockbox"))}]
    ["/data/ingest" {:no-doc true :post (partial ingest-form sys)}]
    ["/data/universes" {:no-doc true
                        :post (fn [{:keys [form-params]}]

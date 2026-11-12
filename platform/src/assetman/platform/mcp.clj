@@ -11,7 +11,9 @@
   (:require [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
+            [assetman.platform.lockbox :as lockbox]
             [assetman.platform.schemas :as schemas]
+            [assetman.platform.sweeps :as sweeps]
             [assetman.platform.universes :as universes]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
@@ -31,7 +33,13 @@
 Typical flow: list_strategies → run_backtest → get_backtest for stats/trades. Runs are
 deduplicated: an identical request (same normalized spec, same data, same engine code)
 returns the stored result instantly. Missing market data is ingested automatically on
-first use; use list_series to see what is stored.")
+first use; use list_series to see what is stored.
+
+To tune parameters use run_sweep (a grid of values; every cell counts as a trial in the
+deflated Sharpe). If a lockbox is set (get_lockbox), research runs stop before it; when
+you have settled on one configuration, evaluate_holdout tests it out of sample. Only the
+first holdout evaluation is clean, so evaluate once, at the end, not to pick between
+candidates.")
 
 ;; ── tools ───────────────────────────────────────────────────────────────────
 
@@ -115,6 +123,48 @@ first use; use list_series to see what is stored.")
     :inputSchema (input-schema schemas/RunFilters)
     :annotations {:readOnlyHint true}
     :handler (fn [sys args] {:runs (mapv #(dissoc % :worker :data :spec) (backtests/list-runs sys args))})}
+
+   {:name "run_sweep"
+    :title "Run parameter sweep"
+    :description (str "Run a backtest request over every combination of `grid` values (at most 500 cells; "
+                      "each is an ordinary deduplicated backtest). Returns per-cell metrics and the best "
+                      "cell by Sharpe with its deflated Sharpe, which accounts for every cell tried. If not "
+                      "finished within wait_seconds, poll get_sweep.")
+    :inputSchema (input-schema
+                  (-> schemas/SweepRequest
+                      (mu/merge [:map [:wait_seconds {:optional true :description "How long to wait (default 300)"}
+                                       [:int {:min 0 :max 600}]]])))
+    :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
+    :handler (fn [sys {:keys [wait_seconds] :as args}]
+               (sweeps/submit! sys (dissoc args :wait_seconds) {:wait-ms (* 1000 (or wait_seconds 300))}))}
+
+   {:name "get_sweep"
+    :title "Get sweep"
+    :description "A sweep by id: every cell's params, status and metrics, and the best cell."
+    :inputSchema (input-schema [:map [:id :string]])
+    :annotations {:readOnlyHint true}
+    :handler (fn [sys {:keys [id]}]
+               (or (sweeps/get-sweep sys id)
+                   (throw (ex-info (str "no sweep " id) {:type :bad-request}))))}
+
+   {:name "get_lockbox"
+    :title "Get lockbox"
+    :description (str "The holdout period reserved from research (bars from its start on are hidden from "
+                      "backtests and sweeps) and how many configurations have been evaluated on it.")
+    :inputSchema {:type "object" :properties {}}
+    :annotations {:readOnlyHint true}
+    :handler (fn [sys _] (lockbox/status sys))}
+
+   {:name "evaluate_holdout"
+    :title "Evaluate on holdout"
+    :description (str "Test one finished research run's exact configuration on the lockbox period: the "
+                      "out-of-sample check. Recorded; only the first evaluation of a holdout is clean, so "
+                      "call this once for the configuration you have committed to, not to compare candidates.")
+    :inputSchema (input-schema [:map [:id [:string {:description "Research run id"}]]
+                                [:wait_seconds {:optional true} [:int {:min 0 :max 600}]]])
+    :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true}
+    :handler (fn [sys {:keys [id wait_seconds]}]
+               (run-summary (lockbox/evaluate! sys id {:wait-ms (* 1000 (or wait_seconds 120)) :result? true})))}
 
    {:name "list_universes"
     :title "List universes"

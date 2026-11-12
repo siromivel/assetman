@@ -232,18 +232,67 @@
                            (throw (bad-request (str "no " source "/" interval " bars for " symbol)
                                                {:series series}))))]))))
 
+(defn content-id
+  "Short content hash of a JSON-able value (map key order doesn't matter)."
+  [x]
+  (subs (sha256-hex (canonical-json x)) 0 24))
+
+;; ── lockbox ─────────────────────────────────────────────────────────────────
+
+(defn lockbox
+  "The reserved holdout: {:start \"YYYY-MM-DDT00:00:00\" :set_at ..}, or nil. Bars from
+  `start` on are hidden from research runs; only an explicit holdout evaluation reads them."
+  [{:keys [catalog]}]
+  (catalog/setting catalog "lockbox"))
+
+(defn research-end
+  "Exclusive end for a research run so every bar it reads has *closed* by the lockbox
+  start. Daily-or-longer bars are keyed by their first day, so a weekly bar that
+  started before the lockbox but ends inside it is left out too."
+  ^String [^String lockbox-start interval]
+  (let [lb (java.time.LocalDateTime/parse lockbox-start)
+        dur (bars/duration interval)
+        day (java.time.Duration/ofDays 1)]
+    (.format iso (if (pos? (compare dur day)) (.plus (.minus lb dur) day) lb))))
+
+(defn- apply-lockbox
+  "Research runs end before the lockbox; a holdout run covers exactly the lockbox
+  (warmup may read earlier, research-period bars). Synthetic-data runs are exempt."
+  [sys {:keys [start end interval offline] :as spec} holdout?]
+  (let [lb (:start (lockbox sys))]
+    (cond
+      offline spec
+      holdout? (if lb
+                 (assoc spec :start lb :end nil :holdout true)
+                 (throw (bad-request "no lockbox is set; there is no holdout to evaluate on" {})))
+      (nil? lb) spec
+      :else
+      (let [limit (research-end lb interval)]
+        (when (and start (not (neg? (compare start limit))))
+          (throw (bad-request (str "the range starts inside the lockbox (data from " (subs lb 0 10)
+                                   " on is the holdout); evaluate a finished research run on it instead")
+                              {:lockbox lb})))
+        (when (and end (pos? (compare end limit)))
+          (throw (bad-request (str "the range ends inside the lockbox (data from " (subs lb 0 10)
+                                   " on is the holdout); end on or before " (subs limit 0 10)
+                                   " or leave end blank")
+                              {:lockbox lb})))
+        (assoc spec :end (or end limit))))))
+
 (defn identify
   "Normalized spec + data fingerprint + engine version -> {:id :spec :data :engine-version}.
   Asks the engine which bars the run reads (warmup, extra intervals), ingests any
-  series never stored, then fingerprints those exact ranges."
-  [{:keys [engine] :as sys} request]
-  (let [spec (normalize sys request)
+  series never stored, then fingerprints those exact ranges. Research runs are
+  clipped to before the lockbox; `holdout?` evaluates on it instead."
+  ([sys request] (identify sys request {}))
+  ([{:keys [engine] :as sys} request {:keys [holdout?]}]
+  (let [spec (apply-lockbox sys (normalize sys request) holdout?)
         plan* #(engine-call (fn [] (engine/plan engine spec)))
         plan (let [p (plan*)] (if (and (not (:offline spec)) (ensure-series! sys spec p)) (plan*) p))
         data (data-fingerprint sys spec plan)
         version (engine/code-version engine)]
-    {:id (subs (sha256-hex (canonical-json {:spec spec :data data :engine version})) 0 24)
-     :spec spec :data data :engine-version version}))
+    {:id (content-id {:spec spec :data data :engine version})
+     :spec spec :data data :engine-version version})))
 
 ;; ── result blobs ────────────────────────────────────────────────────────────
 
@@ -318,32 +367,81 @@
         (cond-> {:index (pick index) :values (pick values) :downsampled_from n}
           benchmark (assoc :benchmark (pick benchmark)))))))
 
+(defn- reads-from? [data ts]
+  (some #(and (map? %) (:last_ts %) (not (neg? (compare (:last_ts %) ts)))) (vals data)))
+
+(defn holdout-report
+  "Where a run sits relative to the lockbox:
+    research:    ended before the lockbox (:evaluated = holdout runs made from it);
+                 :overlaps true when it read lockbox bars (made before the lockbox was set)
+    unprotected: no lockbox is set, every bar is in-sample
+    holdout:     an evaluation on the lockbox; :evaluation is its ordinal among the
+                 distinct research runs evaluated on this holdout data (1 = the clean,
+                 first look), :evaluations the total so far"
+  [{:keys [catalog] :as sys} {:keys [id spec data]}]
+  (when-not (:offline spec)
+    (let [lb (:start (lockbox sys))
+          opens (catalog/openings catalog)]
+      (if (:holdout spec)
+        (let [seen (->> opens (filter #(reads-from? (:data %) (:start spec)))
+                        (map :research_run) distinct vec)
+              research (some #(when (= id (:holdout_run %)) (:research_run %)) opens)
+              rrow (some->> research (catalog/backtest catalog))]
+          {:period "holdout" :lockbox_start (:start spec)
+           :research_run research
+           :research_metrics (:metrics rrow)
+           :research_range (some-> rrow :spec (select-keys [:start :end]))
+           :evaluation (some-> (.indexOf ^java.util.List seen research) (as-> i (when (>= i 0) (inc i))))
+           :evaluations (count seen)})
+        {:period (if lb "research" "unprotected")
+         :lockbox_start lb
+         :overlaps (boolean (and lb (reads-from? data lb)))
+         :evaluated (vec (distinct (for [o opens :when (= id (:research_run o))] (:holdout_run o))))}))))
+
 (defn get-run
   "Registry row, plus the stored result when `result?` and the run is done.
   `max-points` thins the equity curve (see downsample-equity). Done runs carry
-  :selection, the selection-bias report over every variant tried on the same data."
+  :selection, the selection-bias report over every variant tried on the same data,
+  and :holdout, the run's relation to the lockbox."
   ([sys id] (get-run sys id {}))
-  ([{:keys [catalog data-dir]} id {:keys [result? max-points]}]
+  ([{:keys [catalog data-dir] :as sys} id {:keys [result? max-points]}]
    (when-let [row (catalog/backtest catalog id)]
      (cond-> row
-       (= "done" (:status row)) (assoc :selection (selection/for-run catalog row))
+       (= "done" (:status row)) (assoc :selection (when-not (get-in row [:spec :holdout])
+                                                    (selection/for-run catalog row))
+                                       :holdout (holdout-report sys row))
        (and result? (= "done" (:status row)))
        (assoc :result (cond-> (read-result data-dir id)
                         max-points (update :equity downsample-equity max-points)))))))
 
+(defn launch!
+  "Register an identified job and queue it unless an identical run exists.
+  Returns {:id :cached? :future} (future nil when nothing is pending here)."
+  [sys job]
+  (let [{:keys [row enqueue?]} (catalog/claim-backtest! (:catalog sys) (assoc job :worker catalog/this-worker))]
+    {:id (:id job)
+     :cached? (and (not enqueue?) (= "done" (:status row)))
+     :future (if enqueue? (enqueue! sys job) (.get ^ConcurrentHashMap jobs (:id job)))}))
+
+(defn await-all
+  "Wait for launched jobs to finish, at most `wait-ms` in total."
+  [launched wait-ms]
+  (when wait-ms
+    (let [deadline (+ (System/currentTimeMillis) (long wait-ms))]
+      (doseq [{fut :future} launched :when fut]
+        (try (.get ^Future fut (max 0 (- deadline (System/currentTimeMillis))) TimeUnit/MILLISECONDS)
+             (catch TimeoutException _ nil))))))
+
 (defn submit!
   "Request a backtest. Returns the registry row plus :cached? (true when an
   identical run already exists). With :wait-ms, blocks up to that long for it to
-  finish. Throws ex-info {:type :bad-request} for invalid requests."
-  [sys request {:keys [wait-ms result? max-points]}]
-  (let [job (identify sys request)
-        {:keys [row enqueue?]} (catalog/claim-backtest! (:catalog sys) (assoc job :worker catalog/this-worker))
-        fut (if enqueue? (enqueue! sys job) (.get ^ConcurrentHashMap jobs (:id job)))]
-    (when (and wait-ms fut)
-      (try (.get ^Future fut (long wait-ms) TimeUnit/MILLISECONDS)
-           (catch TimeoutException _ nil)))
-    (assoc (get-run sys (:id job) {:result? result? :max-points max-points})
-           :cached? (and (not enqueue?) (= "done" (:status row))))))
+  finish. `holdout?` runs it on the lockbox instead (see lockbox/evaluate!).
+  Throws ex-info {:type :bad-request} for invalid requests."
+  [sys request {:keys [wait-ms result? max-points holdout?]}]
+  (let [l (launch! sys (identify sys request {:holdout? holdout?}))]
+    (await-all [l] wait-ms)
+    (assoc (get-run sys (:id l) {:result? result? :max-points max-points})
+           :cached? (:cached? l))))
 
 (defn list-runs
   "Registry rows, most recently requested first. :symbol matches the ticker in any
