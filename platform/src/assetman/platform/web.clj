@@ -77,6 +77,18 @@
 (defn- range-label [{:keys [start end]}]
   (str (or (date-part start) "earliest") " → " (or (date-part end) "latest")))
 
+(defn- equal-weights? [weights]
+  (let [ws (vals weights)] (or (empty? ws) (every? #(< (Math/abs (- (double %) (double (first ws)))) 1e-9) ws))))
+
+(defn- pct-weight [w] (str (fmt-compact (* 100 (double w)) 2) "%"))
+
+(defn- tickers-label
+  "SPY · QQQ, or with unequal weights SPY 60% · TLT 40%."
+  [{:keys [symbols weights]}]
+  (let [ws (update-keys (or weights {}) #(if (keyword? %) (subs (str %) 1) (str %)))]
+    (str/join " · " (for [s symbols]
+                      (if (equal-weights? ws) s (str s " " (pct-weight (get ws s 0))))))))
+
 (defn- params-label [params]
   (str/join " " (for [[k v] (sort-by key params)] (str (name k) "=" (fmt-compact v)))))
 
@@ -145,9 +157,26 @@
               [:label.field.grow {:for "f-symbols"}
                [:span.label "Tickers"]
                [:input {:type "text" :name "symbols" :id "f-symbols" :required true
-                        :value (get values "symbols") :placeholder "SPY, QQQ  or  BTCUSDT"
+                        :value (get values "symbols") :placeholder "SPY=60, TLT=40, binance:BTCUSDT=10"
                         :autocomplete "off" :spellcheck "false"}]
-               [:span.hint "Comma-separated; each ticker becomes its own run"]]]
+               [:span.hint "Comma-separated. Optional weights as TICKER=weight (default equal); "
+                "prefix a source to mix feeds, e.g. binance:BTCUSDT"]]]
+             [:div.row
+              [:fieldset.field.radios
+               [:legend.label "Run as"]
+               (for [[v label] [["portfolio" "One portfolio (shared cash)"]
+                                ["separate" "A separate backtest per ticker"]]]
+                 [:label.radio
+                  [:input {:type "radio" :name "mode" :value v
+                           :checked (= v (get values "mode" "portfolio"))}]
+                  " " label])]
+              [:label.field {:for "f-rebalance"}
+               [:span.label "Rebalance"]
+               [:select {:name "rebalance" :id "f-rebalance"}
+                (for [[v label] [["" "Never"] ["weekly" "Weekly"] ["monthly" "Monthly"]
+                                 ["quarterly" "Quarterly"] ["yearly" "Yearly"]]]
+                  [:option {:value v :selected (= v (get values "rebalance" ""))} label])]
+               [:span.hint "Portfolios only: reset held positions to target weights"]]]
              [:div.row
               [:label.field {:for "f-source"}
                [:span.label "Source"]
@@ -189,15 +218,28 @@
                                  raw (get form field)]
                            :when (if (= "boolean" type) true (not (str/blank? raw)))]
                        [name (if (= "boolean" type) (= "on" raw) (parse-param p raw))]))
-        symbols (->> (str/split (str (get form "symbols")) #"[,\s]+") (remove str/blank?) distinct)
-        blank->nil #(when-not (str/blank? %) %)]
-    (when (empty? symbols)
+        tokens (->> (str/split (str (get form "symbols")) #"[,\s]+") (remove str/blank?))
+        entries (for [t tokens
+                      :let [[sym w] (str/split t #"=" 2)]]
+                  [sym (when w (or (parse-double (str/replace w #"%$" ""))
+                                   (throw (ex-info (str "weight for " sym " must be a number, got " (pr-str w))
+                                                   {:type :bad-request}))))])
+        weighted (filter second entries)
+        blank->nil #(when-not (str/blank? %) %)
+        base {:strategy strategy
+              :source (get form "source") :interval (get form "interval")
+              :start (blank->nil (get form "start")) :end (blank->nil (get form "end"))
+              :params params}]
+    (when (empty? entries)
       (throw (ex-info "enter at least one ticker" {:type :bad-request})))
-    (for [sym symbols]
-      {:strategy strategy :symbols [sym]
-       :source (get form "source") :interval (get form "interval")
-       :start (blank->nil (get form "start")) :end (blank->nil (get form "end"))
-       :params params})))
+    (when (and (seq weighted) (not= (count weighted) (count entries)))
+      (throw (ex-info "give every ticker a weight, or none (equal weights)" {:type :bad-request})))
+    (if (= "separate" (get form "mode"))
+      (for [[sym] (distinct entries)] (assoc base :symbols [sym]))
+      [(assoc base
+              :symbols (mapv first entries)
+              :weights (when (seq weighted) (into {} weighted))
+              :rebalance (blank->nil (get form "rebalance")))])))
 
 (defn- submit-form [sys {:keys [form-params]}]
   (try
@@ -214,14 +256,15 @@
 
 ;; ── runs list ───────────────────────────────────────────────────────────────
 
-(defn- run-row [{:keys [id status strategy symbols source interval spec metrics requests last_requested_at]}]
+(defn- run-row [{:keys [id status strategy source interval spec metrics requests last_requested_at]}]
   [:tr
    [:td [:a {:href (str "/runs/" id)} (status-badge status)]]
-   [:td [:a {:href (str "/runs/" id)} (str/join ", " symbols)]]
+   [:td.small [:a {:href (str "/runs/" id)} (tickers-label spec)]]
    [:td strategy]
    [:td.muted (str source " · " interval)]
    [:td.muted (range-label spec)]
-   [:td.muted.small (params-label (:params spec))]
+   [:td.muted.small (params-label (:params spec))
+    (when-let [r (:rebalance spec)] (str " rebalance=" r))]
    [:td.num {:class (signed-class (:total_return_pct metrics))} (fmt-pct (:total_return_pct metrics))]
    [:td.num.muted (fmt-pct (:benchmark_return_pct metrics))]
    [:td.num (fmt-num (:sharpe metrics))]
@@ -268,13 +311,16 @@
 
 ;; ── run detail ──────────────────────────────────────────────────────────────
 
-(defn- rerun-href [{:keys [strategy symbols source interval start end params]}]
-  (str "/?" (query-string (merge {:strategy strategy :symbols (str/join ", " symbols)
-                                  :source source :interval interval
+(defn- rerun-href [{:keys [strategy symbols source interval start end params weights rebalance]}]
+  (let [ws (update-keys (or weights {}) #(if (keyword? %) (subs (str %) 1) (str %)))
+        tickers (str/join ", " (for [s symbols]
+                                 (if (equal-weights? ws) s (str s "=" (fmt-compact (* 100 (double (get ws s 0))) 4)))))]
+  (str "/?" (query-string (merge {:strategy strategy :symbols tickers
+                                  :source source :interval interval :rebalance rebalance
                                   :start (date-part start) :end (date-part end)}
                                  (into {} (for [[k v] params]
                                             [(str "p." strategy "." (name k))
-                                             (if (boolean? v) (when v "on") v)]))))))
+                                             (if (boolean? v) (when v "on") v)])))))))
 
 (defn- tile [label value & [cls sub]]
   [:div.tile
@@ -306,8 +352,27 @@
 
 (def ^:private max-trades-shown 250)
 
+(defn- assets-table [assets]
+  [:section
+   [:h2 "Assets"]
+   [:div.table-wrap
+    [:table
+     [:thead [:tr [:th "Ticker"] [:th.num "Weight"] [:th.num "Contribution"] [:th.num "PnL"]
+              [:th.num "Trades"] [:th.num "Win rate"] [:th.num {:title "Share of bars with a position"} "In market"]
+              [:th.num "Asset buy & hold"]]]
+     [:tbody
+      (for [{:keys [symbol weight contribution_pct pnl trades win_rate_pct exposure_pct buy_hold_return_pct]} assets]
+        [:tr [:td symbol] [:td.num (pct-weight weight)]
+         [:td.num {:class (signed-class contribution_pct)} (fmt-pct contribution_pct)]
+         [:td.num {:class (signed-class pnl)} (fmt-num pnl)]
+         [:td.num (fmt-num trades)] [:td.num (fmt-pct win_rate_pct)] [:td.num (fmt-pct exposure_pct)]
+         [:td.num.muted (fmt-pct buy_hold_return_pct)]])]]]
+   [:p.hint "Contribution is each asset's PnL as a share of starting cash; they add up to the total return. "
+    "With rebalancing, every partial sale counts as a closed trade."]])
+
 (defn- trades-table [trades]
   (let [n (count trades)
+        multi? (< 1 (count (distinct (map :symbol trades))))
         shown (take max-trades-shown (rseq (vec trades)))]
     [:section
      [:h2 "Trades " [:span.muted (str "(" n ")")]]
@@ -318,12 +383,13 @@
        [:p.empty "No trades."]
        [:div.table-wrap
         [:table
-         [:thead [:tr [:th "Entry"] [:th.num "Entry price"] [:th "Exit"] [:th.num "Exit price"]
+         [:thead [:tr (when multi? [:th "Ticker"]) [:th "Entry"] [:th.num "Entry price"] [:th "Exit"] [:th.num "Exit price"]
                   [:th.num "Size"] [:th.num "PnL"] [:th.num "Return"] [:th "Direction"] [:th "Status"]]]
          [:tbody
-          (for [{:keys [entry_ts entry_price exit_ts exit_price size pnl direction status] :as t} shown
+          (for [{:keys [symbol entry_ts entry_price exit_ts exit_price size pnl direction status] :as t} shown
                 :let [ret (:return t)]]
             [:tr
+             (when multi? [:td symbol])
              [:td (fmt-ts entry_ts)] [:td.num (fmt-num entry_price)]
              [:td (if (= "Open" status) "–" (fmt-ts exit_ts))] [:td.num (fmt-num exit_price)]
              [:td.num (fmt-compact size)]
@@ -335,14 +401,17 @@
   (if-let [{:keys [status spec result error requests created_at finished_at duration_ms engine_version
                    data result_bytes]}
            (backtests/get-run sys id {:result? true :max-points 1500})]
-    (let [{:keys [strategy symbols source interval params]} spec
+    (let [{:keys [strategy symbols source interval params rebalance]} spec
           pending? (#{"queued" "running"} status)]
       (layout {:title (str strategy " · " (str/join ", " symbols)) :active :runs
                :refresh (when pending? 2)}
               [:div.title-row
                [:h1 (str/join ", " symbols) " " [:span.muted "· " strategy]]
                (status-badge status)]
-              [:p.subtitle (str source " · " interval " · " (range-label spec) " · " (params-label params))]
+              [:p.subtitle (str/join " · " (remove nil? [(when (< 1 (count symbols)) (tickers-label spec))
+                                                          source interval (range-label spec)
+                                                          (when rebalance (str "rebalanced " rebalance))
+                                                          (params-label params)]))]
               [:div.actions
                [:a.button.secondary {:href (rerun-href spec)} "Edit & re-run"]
                [:a.button.secondary {:href (str "/api/backtests/" id)} "JSON"]]
@@ -385,6 +454,7 @@
                                   (fmt-ts (:last_ts fp)))]])
                      (for [[k v] (sort-by key params)]
                        [:tr [:th (str "Param · " (name k))] [:td (fmt-compact v)]])]]]]
+                 (when (< 1 (count (:assets result))) (assets-table (:assets result)))
                  (trades-table (:trades result)))
                 nil)))
     (html-response 404 (layout {:title "Not found" :active :runs}

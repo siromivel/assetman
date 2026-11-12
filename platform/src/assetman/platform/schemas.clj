@@ -10,7 +10,10 @@
 (def BacktestRequest
   [:map
    [:strategy [:string {:description "Strategy name (see list_strategies)"}]]
-   [:symbols [:vector {:min 1 :description "Tickers; exactly one is supported for now"} :string]]
+   [:symbols [:vector {:min 1 :max 100
+                       :description (str "Tickers. Several form one portfolio sharing cash. "
+                                         "Prefix with a source to mix feeds, e.g. binance:BTCUSDT")}
+              :string]]
    [:source {:optional true} [:string {:description "Data source: yahoo (default) or binance"}]]
    [:interval {:optional true :description "Bar interval (default 1d)"} Interval]
    [:start {:optional true} Date]
@@ -18,6 +21,14 @@
    [:params {:optional true
              :description "Strategy + portfolio params; omitted ones take their defaults"}
     [:map-of :keyword :any]]
+   [:weights {:optional true
+              :description (str "Ticker -> target weight, normalized to sum to 1 (default equal). "
+                                "An asset holds its weight of portfolio value while its signal is long; "
+                                "otherwise that sleeve is cash.")}
+    [:map-of :keyword [:and number? [:> 0]]]]
+   [:rebalance {:optional true
+                :description "Reset held positions to their target weights at the start of each period (default never)"}
+    [:maybe [:enum "weekly" "monthly" "quarterly" "yearly"]]]
    [:offline {:optional true :description "Use synthetic prices instead of stored data"} :boolean]])
 
 (def IngestRequest

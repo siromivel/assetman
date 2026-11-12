@@ -43,6 +43,19 @@
                            "source" "nope"})]
         (is (= 400 (:status r)))
         (is (not (str/includes? (body r) "<script>x</script>")))))
+    (testing "portfolio entry: weights, rebalance, and per-ticker mode"
+      (let [loc (get-in (submit app {"strategy" "ma_crossover" "symbols" "SPY=60, QQQ=40" "mode" "portfolio"
+                                     "rebalance" "monthly" "source" "yahoo" "interval" "1d"})
+                        [:headers "Location"])
+            page (body (app (mock/request :get loc)))]
+        (is (re-matches #"/runs/[0-9a-f]{24}" loc))
+        (is (str/includes? page "QQQ 40% · SPY 60%"))
+        (is (str/includes? page "rebalanced monthly")))
+      (let [r (submit app {"strategy" "ma_crossover" "symbols" "SPY=60, QQQ" "mode" "portfolio"})]
+        (is (= 400 (:status r)))
+        (is (str/includes? (body r) "give every ticker a weight")))
+      (let [r (submit app {"strategy" "ma_crossover" "symbols" "SPY, QQQ" "mode" "separate"})]
+        (is (str/starts-with? (get-in r [:headers "Location"]) "/runs?ids="))))
     (is (= 404 (:status (app (mock/request :get "/runs/nope")))))
     (is (str/includes? (body (app (mock/request :get "/data"))) "SPY"))
     (is (= 200 (:status (app (mock/request :get "/static/app.js")))))))

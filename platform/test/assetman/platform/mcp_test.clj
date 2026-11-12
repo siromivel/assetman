@@ -47,7 +47,7 @@
         (is (= [10000.0] (get-in r [:result :equity :values])))
         (is (= [] (get-in r [:result :trades])))))
     (is (= 1 (count (get-in (call-tool sys "list_backtests" {:symbol "SPY"}) [:structuredContent :runs]))))
-    (is (= "SPY" (get-in (call-tool sys "list_series" {}) [:structuredContent :series 0 :symbol])))
+    (is (= #{"SPY" "QQQ"} (set (map :symbol (get-in (call-tool sys "list_series" {}) [:structuredContent :series])))))
     (testing "domain errors are tool errors, not protocol errors"
       (let [r (call-tool sys "run_backtest" {:strategy "ma_crossover" :symbol "SPY" :params {:bogus 1}})]
         (is (true? (:isError r)))

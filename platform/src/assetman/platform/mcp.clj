@@ -42,7 +42,7 @@ first use; use list_series to see what is stored.")
   [run]
   (-> run
       (dissoc :worker :data)
-      (update :result #(some-> % (select-keys [:metrics :stats])))
+      (update :result #(some-> % (select-keys [:metrics :stats :assets])))
       (cond-> (nil? (:result run)) (dissoc :result))))
 
 (defn- symbols-arg [{:keys [symbol symbols]}]
@@ -60,8 +60,9 @@ first use; use list_series to see what is stored.")
 
    {:name "run_backtest"
     :title "Run backtest"
-    :description (str "Run a strategy over one symbol's stored bars and return headline metrics "
-                      "and the full stats table. Returns the stored result if an identical run "
+    :description (str "Run a strategy over one ticker or a portfolio of tickers (shared cash, optional "
+                      "weights and periodic rebalancing) and return headline metrics, the stats table "
+                      "and a per-asset breakdown. Returns the stored result if an identical run "
                       "exists. If the run doesn't finish within wait_seconds, the status is "
                       "queued/running; poll get_backtest with the returned id.")
     :inputSchema (input-schema

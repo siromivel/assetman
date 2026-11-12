@@ -119,11 +119,13 @@
   (decode-backtest (jdbc/execute-one! ds ["SELECT * FROM backtests WHERE id=?" id] opts)))
 
 (defn backtests
-  "Most recently requested first. Filters: :strategy :symbol :status :limit."
+  "Most recently requested first. Filters: :strategy :symbol (matches portfolios
+  containing it, with or without a source prefix) :status :limit."
   [ds {:keys [strategy symbol status limit] :or {limit 50}}]
   (let [clauses (cond-> []
                   strategy (conj ["strategy = ?" strategy])
-                  symbol (conj ["EXISTS (SELECT 1 FROM json_each(symbols) WHERE value = ?)" symbol])
+                  symbol (conj ["EXISTS (SELECT 1 FROM json_each(symbols) WHERE value = ? OR value LIKE ('%:' || ?))"
+                                symbol symbol])
                   status (conj ["status = ?" status]))
         where (when (seq clauses) (str " WHERE " (str/join " AND " (map first clauses))))]
     (mapv decode-backtest
