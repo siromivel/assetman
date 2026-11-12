@@ -8,7 +8,7 @@
     (let [res (engine/run-backtest engine/default-engine
                                    {:strategy "ma_crossover" :symbols ["SYN"] :offline true
                                     :params {:fast 10 :slow 30}})]
-      (is (= #{:spec :metrics :stats :equity :trades} (set (keys res))))
+      (is (= #{:spec :metrics :stats :equity :assets :trades} (set (keys res))))
       (is (Double/isFinite (get-in res [:metrics :total_return_pct])))
       (is (= "Start" (:name (first (:stats res)))) "stats keep vectorbt's order")
       (is (= (count (get-in res [:equity :index])) (count (get-in res [:equity :values]))))

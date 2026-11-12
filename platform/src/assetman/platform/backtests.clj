@@ -17,6 +17,7 @@
             [assetman.platform.etl :as etl]
             [assetman.platform.store :as store]
             [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.walk :as walk]
             [jsonista.core :as json])
   (:import (java.io File)
@@ -51,9 +52,51 @@
       "boolean" (if (boolean? v) v (fail))
       (if (string? v) v (fail)))))
 
+(def rebalance-periods #{"weekly" "monthly" "quarterly" "yearly"})
+
+(def max-symbols 100)
+
+(defn- key->str [k] (if (keyword? k) (subs (str k) 1) (str k)))
+
+(defn parse-symbol
+  "'binance:BTCUSDT' -> [\"binance\" \"BTCUSDT\"]; 'SPY' -> [default-source \"SPY\"].
+  Tickers are upper-cased."
+  [default-source s]
+  (let [[a b] (str/split (str/trim (str s)) #":" 2)]
+    (if b [(str/trim a) (str/upper-case (str/trim b))] [default-source (str/upper-case a)])))
+
+(defn- canonical-symbol
+  "Drop the source prefix when it is the run's default source."
+  [default-source s]
+  (let [[src sym] (parse-symbol default-source s)]
+    (when (str/blank? sym) (throw (bad-request (str "empty ticker in " (pr-str s)) {})))
+    (if (= src default-source) sym (str src ":" sym))))
+
+(defn- round12 [^double x] (/ (Math/round (* x 1e12)) 1e12))
+
+(defn- normalize-weights
+  "Symbol -> weight summing to 1 (equal by default), keyed by canonical symbol."
+  [default-source symbols weights]
+  (if (empty? weights)
+    (into (sorted-map) (for [s symbols] [s (round12 (/ 1.0 (count symbols)))]))
+    (let [w (into {} (for [[k v] weights] [(canonical-symbol default-source (key->str k)) v]))
+          unknown (remove (set symbols) (keys w))
+          missing (remove w symbols)]
+      (when (or (seq unknown) (seq missing))
+        (throw (bad-request (str "weights must cover exactly the tickers"
+                                 (when (seq unknown) (str "; not in tickers: " (str/join ", " unknown)))
+                                 (when (seq missing) (str "; no weight for: " (str/join ", " missing))))
+                            {:unknown unknown :missing missing})))
+      (when-let [bad (seq (remove #(and (number? %) (pos? (double %)) (Double/isFinite (double %))) (vals w)))]
+        (throw (bad-request (str "weights must be positive numbers, got " (pr-str (vec bad))) {})))
+      (let [total (reduce + (map double (vals w)))]
+        (into (sorted-map) (for [[k v] w] [k (round12 (/ (double v) total))]))))))
+
 (defn normalize
-  "Validate a request and fill every default so equivalent requests are equal."
-  [{:keys [engine sources]} {:keys [strategy symbols source interval start end params offline]}]
+  "Validate a request and fill every default so equivalent requests are equal.
+  Tickers are canonicalized (upper-cased, default-source prefix dropped) and sorted,
+  so a portfolio's identity doesn't depend on the order its tickers were given in."
+  [{:keys [engine sources]} {:keys [strategy symbols source interval start end params offline weights rebalance]}]
   (let [desc (or (some #(when (= strategy (:name %)) %) (engine/strategies engine))
                  (throw (bad-request (str "unknown strategy " (pr-str strategy))
                                      {:available (mapv :name (engine/strategies engine))})))
@@ -61,27 +104,39 @@
         interval (or interval "1d")
         params (update-keys (or params {}) name)
         known (set (map :name (:params desc)))
-        unknown (remove known (keys params))]
+        unknown (remove known (keys params))
+        syms (mapv #(canonical-symbol source %) symbols)
+        rebalance (not-empty rebalance)]
     (when (seq unknown)
       (throw (bad-request (str "unknown params " (vec unknown) " for " strategy "; accepted: " (sort known))
                           {:unknown unknown})))
-    (when-not (= 1 (count symbols))
-      (throw (bad-request "exactly one symbol is supported for now" {:symbols symbols})))
+    (when (empty? syms) (throw (bad-request "at least one ticker is required" {})))
+    (when (> (count syms) max-symbols)
+      (throw (bad-request (str "at most " max-symbols " tickers per run") {:count (count syms)})))
+    (when-let [dupes (seq (for [[s n] (frequencies syms) :when (> n 1)] s))]
+      (throw (bad-request (str "duplicate tickers: " (str/join ", " dupes)) {:duplicates dupes})))
+    (when (and rebalance (not (rebalance-periods rebalance)))
+      (throw (bad-request (str "unknown rebalance " (pr-str rebalance) "; use one of " (sort rebalance-periods))
+                          {})))
     (when-not offline
-      (when-not (contains? sources source)
-        (throw (bad-request (str "unknown source " (pr-str source)) {:available (keys sources)})))
+      (doseq [src (distinct (map #(first (parse-symbol source %)) syms))]
+        (when-not (contains? sources src)
+          (throw (bad-request (str "unknown source " (pr-str src)) {:available (keys sources)}))))
       (when-not (contains? bars/intervals interval)
         (throw (bad-request (str "unknown interval " (pr-str interval)) {:available (keys bars/intervals)}))))
-    {:strategy strategy
-     :symbols (vec symbols)
-     :source source
-     :interval interval
-     :start (canonical-time start)
-     :end (canonical-time end)
-     :offline (boolean offline)
-     :params (into (sorted-map)
-                   (for [p (:params desc)]
-                     [(:name p) (coerce-param strategy p (get params (:name p) (:default p)))]))}))
+    (let [syms (vec (sort syms))]
+      {:strategy strategy
+       :symbols syms
+       :source source
+       :interval interval
+       :start (canonical-time start)
+       :end (canonical-time end)
+       :offline (boolean offline)
+       :weights (normalize-weights source syms weights)
+       :rebalance rebalance
+       :params (into (sorted-map)
+                     (for [p (:params desc)]
+                       [(:name p) (coerce-param strategy p (get params (:name p) (:default p)))]))})))
 
 (defn- canonical-json
   "JSON with map keys sorted at every level, for hashing."
@@ -100,18 +155,19 @@
   (if offline
     {:synthetic true}
     (into (sorted-map)
-          (for [sym symbols
-                :let [series {:source source :symbol sym :interval interval}]]
+          (for [s symbols
+                :let [[src sym] (parse-symbol source s)
+                      series {:source src :symbol sym :interval interval}]]
             (do
               (when-not (catalog/series catalog series)
                 (let [r (etl/ingest! sys series)]
                   (when (= "failed" (:status r))
-                    (throw (bad-request (str "could not ingest " source "/" interval "/" sym
+                    (throw (bad-request (str "could not ingest " src "/" interval "/" sym
                                              "; see dead letters") {:ingest r})))))
-              [sym (or (store/fingerprint data-dir series start end)
-                       (throw (bad-request (str "no " source "/" interval " bars for " sym
-                                                " in [" (or start "…") ", " (or end "…") ")")
-                                           {:series series})))])))))
+              [s (or (store/fingerprint data-dir series start end)
+                     (throw (bad-request (str "no " src "/" interval " bars for " sym
+                                              " in [" (or start "…") ", " (or end "…") ")")
+                                         {:series series})))])))))
 
 (defn identify
   "Normalized spec + data fingerprint + engine version -> {:id :spec :data :engine-version}."
@@ -219,8 +275,12 @@
     (assoc (get-run sys (:id job) {:result? result? :max-points max-points})
            :cached? (and (not enqueue?) (= "done" (:status row))))))
 
-(defn list-runs [{:keys [catalog]} filters]
-  (catalog/backtests catalog filters))
+(defn list-runs
+  "Registry rows, most recently requested first. :symbol matches the ticker in any
+  source and any portfolio containing it."
+  [{:keys [catalog]} filters]
+  (catalog/backtests catalog (cond-> filters
+                               (:symbol filters) (update :symbol #(second (parse-symbol nil %))))))
 
 (defn strategies [{:keys [engine]}]
   (engine/strategies engine))

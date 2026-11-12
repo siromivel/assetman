@@ -7,6 +7,24 @@ from collections.abc import Iterable
 import pandas as pd
 import vectorbt as vbt
 
+from assetman.strategies.base import position_from_signals
+
+
+def ma_crossover_position(close: pd.DataFrame, fast: int = 20, slow: int = 50) -> pd.DataFrame:
+    """Long when the fast MA crosses above the slow MA, flat when it crosses below.
+
+    Registered strategy form: returns the desired position (True = long) per asset;
+    the portfolio builder decides sizing and allocation.
+    """
+    fast_ma = vbt.MA.run(close, fast, short_name="fast")
+    slow_ma = vbt.MA.run(close, slow, short_name="slow")
+    return position_from_signals(
+        close, fast_ma.ma_crossed_above(slow_ma), fast_ma.ma_crossed_below(slow_ma)
+    )
+
+
+# ── research helpers: each column is an independent, all-in portfolio ────────
+
 
 def _signals_to_portfolio(close, fast_ma, slow_ma, **pf_kwargs) -> vbt.Portfolio:
     entries = fast_ma.ma_crossed_above(slow_ma)

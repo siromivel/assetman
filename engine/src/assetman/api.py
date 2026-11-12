@@ -7,7 +7,7 @@ leak out.
 
   describe_strategies() -> [{name, doc, params: [{name, type, default}]}]
   code_version()        -> str   hash of engine source + key library versions
-  run_backtest(spec)    -> {spec, metrics, stats, equity{index, values, benchmark}, trades}
+  run_backtest(spec)    -> {spec, metrics, stats, equity{index, values, benchmark}, assets, trades}
 """
 
 from __future__ import annotations
@@ -24,14 +24,17 @@ import numpy as np
 import pandas as pd
 import vectorbt as vbt
 
+from assetman import portfolio
 from assetman.data import load_prices, synthetic_prices
-from assetman.strategies import ma_crossover
+from assetman.strategies import buy_and_hold, ma_crossover_position
 
-STRATEGIES: dict[str, Callable[..., vbt.Portfolio]] = {
-    "ma_crossover": ma_crossover,
+# name -> fn(close: DataFrame, **params) -> held-position mask (see strategies/base.py)
+STRATEGIES: dict[str, Callable[..., pd.DataFrame]] = {
+    "buy_and_hold": buy_and_hold,
+    "ma_crossover": ma_crossover_position,
 }
 
-# Portfolio settings every strategy accepts (forwarded to vbt.Portfolio.*).
+# Portfolio settings every strategy accepts (forwarded to the portfolio builder).
 COMMON_PARAMS: dict[str, Any] = {"init_cash": 10_000.0, "fees": 0.001}
 
 # Canonical interval -> pandas frequency (vectorbt uses it to annualise stats).
@@ -45,7 +48,7 @@ def list_strategies() -> list[str]:
 
 
 def _strategy_defaults(fn: Callable) -> dict[str, Any]:
-    params = list(inspect.signature(fn).parameters.values())[1:]  # skip prices
+    params = list(inspect.signature(fn).parameters.values())[1:]  # skip close
     return {
         p.name: p.default
         for p in params
@@ -104,61 +107,118 @@ def resolve_params(name: str, params: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+def parse_symbol(symbol: str, default_source: str) -> tuple[str, str]:
+    """'binance:BTCUSDT' -> ('binance', 'BTCUSDT'); 'SPY' -> (default_source, 'SPY')."""
+    src, sep, sym = symbol.partition(":")
+    return (src, sym) if sep else (default_source, symbol)
+
+
+def _load_close(spec: dict[str, Any], symbols: list[str], interval: str) -> pd.DataFrame:
+    if spec.get("offline"):
+        return synthetic_prices(symbols=symbols)
+    default_source = spec.get("source") or "yahoo"
+    cols = []
+    for s in symbols:
+        source, sym = parse_symbol(s, default_source)
+        cols.append(
+            load_prices(
+                sym,
+                source=source,
+                interval=interval,
+                start=spec.get("start"),
+                end=spec.get("end"),
+                root=spec.get("data_dir"),
+            ).rename(s)
+        )
+    # Align on timestamps every asset has (e.g. crypto weekends drop out next to equities).
+    return pd.concat(cols, axis=1, join="inner").dropna()
+
+
 def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
-    """Run one backtest described by `spec`.
+    """Run one backtest of a single asset or a portfolio described by `spec`.
 
     spec keys:
-      strategy  str             name in STRATEGIES (required)
-      symbols   list[str]       tickers; a single symbol is required for now
-      source    str             data source in the store (default "yahoo")
-      interval  str             bar interval (default "1d")
-      start/end str | None      ISO dates, [start, end)
-      data_dir  str | None      store root (default $ASSETMAN_DATA_DIR or ./data)
-      params    dict            strategy + portfolio params (see describe_strategies)
-      offline   bool            use synthetic GBM prices instead of the store
+      strategy   str               name in STRATEGIES (required)
+      symbols    list[str]         one or more tickers; 'source:TICKER' overrides `source`
+      source     str               default data source (default "yahoo")
+      interval   str               bar interval (default "1d")
+      start/end  str | None        ISO dates, [start, end)
+      weights    dict | None       symbol -> weight (normalized; default equal)
+      rebalance  str | None        weekly | monthly | quarterly | yearly (default none)
+      params     dict              strategy + portfolio params (see describe_strategies)
+      offline    bool              synthetic GBM prices instead of the store
+      data_dir   str | None        store root (default $ASSETMAN_DATA_DIR or ./data)
     """
     name = spec["strategy"]
     if name not in STRATEGIES:
         raise ValueError(f"unknown strategy {name!r}; available: {list_strategies()}")
     symbols = list(spec.get("symbols") or ["SPY"])
-    if len(symbols) != 1:
-        raise ValueError("run_backtest currently supports exactly one symbol")
+    if len(set(symbols)) != len(symbols):
+        raise ValueError(f"duplicate symbols: {symbols}")
     interval = spec.get("interval") or "1d"
     if interval not in FREQ:
         raise ValueError(f"unknown interval {interval!r}; available: {list(FREQ)}")
     params = resolve_params(name, spec.get("params"))
+    weights = portfolio.normalize_weights(symbols, spec.get("weights"))
+    rebalance = spec.get("rebalance")
 
-    if spec.get("offline"):
-        close = synthetic_prices(symbols=symbols)[symbols[0]]
-    else:
-        close = load_prices(
-            symbols[0],
-            source=spec.get("source") or "yahoo",
-            interval=interval,
-            start=spec.get("start"),
-            end=spec.get("end"),
-            root=spec.get("data_dir"),
-        )
-    if close.empty:
-        raise ValueError("no price data in the requested range")
+    close = _load_close(spec, symbols, interval)
+    if len(close) < 2:
+        raise ValueError("not enough overlapping price data in the requested range")
 
-    pf = STRATEGIES[name](close, freq=FREQ[interval], **params)
-    stats = pf.stats()
+    strategy_params = {k: v for k, v in params.items() if k not in COMMON_PARAMS}
+    position = STRATEGIES[name](close, **strategy_params)
+    pf = portfolio.simulate(
+        close,
+        position,
+        weights,
+        rebalance=rebalance,
+        init_cash=params["init_cash"],
+        fees=params["fees"],
+        freq=FREQ[interval],
+    )
     equity = pf.value()
-    benchmark = pf.benchmark_value()
+    benchmark = portfolio.benchmark_value(close, weights, params["init_cash"])
+    stats = pf.stats()
+    bench_return = (benchmark.iloc[-1] / benchmark.iloc[0] - 1) * 100
+    if "Benchmark Return [%]" in stats.index:
+        stats["Benchmark Return [%]"] = bench_return
     return _to_jsonable(
         {
-            "spec": spec | {"params": params},
-            "metrics": _metrics(stats),
+            "spec": spec | {"params": params, "weights": weights.to_dict(), "rebalance": rebalance},
+            "metrics": _metrics(stats) | {"benchmark_return_pct": bench_return},
             "stats": [{"name": k, "value": v} for k, v in stats.items()],
             "equity": {
                 "index": [ts.isoformat() for ts in equity.index],
                 "values": equity.tolist(),
                 "benchmark": benchmark.tolist(),
             },
+            "assets": _assets(pf, close, position, weights, params["init_cash"]),
             "trades": _trades(pf),
         }
     )
+
+
+def _assets(pf, close, position, weights, init_cash) -> list[dict[str, Any]]:
+    """Per-asset breakdown of the portfolio."""
+    trades = pf.trades.records_readable
+    out = []
+    for sym in close.columns:
+        t = trades[trades["Column"] == sym]
+        pnl = float(t["PnL"].sum()) if len(t) else 0.0
+        out.append(
+            {
+                "symbol": sym,
+                "weight": float(weights[sym]),
+                "trades": len(t),
+                "pnl": pnl,
+                "contribution_pct": pnl / init_cash * 100,
+                "win_rate_pct": float((t["PnL"] > 0).mean() * 100) if len(t) else None,
+                "exposure_pct": float(position[sym].mean() * 100),
+                "buy_hold_return_pct": float((close[sym].iloc[-1] / close[sym].iloc[0] - 1) * 100),
+            }
+        )
+    return out
 
 
 def _metrics(stats: pd.Series) -> dict[str, Any]:
@@ -177,6 +237,7 @@ def _metrics(stats: pd.Series) -> dict[str, Any]:
 
 def _trades(pf: vbt.Portfolio) -> list[dict[str, Any]]:
     cols = {
+        "Column": "symbol",
         "Entry Timestamp": "entry_ts",
         "Avg Entry Price": "entry_price",
         "Exit Timestamp": "exit_ts",

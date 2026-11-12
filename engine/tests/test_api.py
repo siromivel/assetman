@@ -22,14 +22,14 @@ def test_run_backtest_offline_is_json_safe():
         }
     )
     json.dumps(res, allow_nan=False)  # must round-trip as strict JSON
-    assert set(res) == {"spec", "metrics", "stats", "equity", "trades"}
+    assert set(res) == {"spec", "metrics", "stats", "equity", "assets", "trades"}
     assert math.isfinite(res["metrics"]["total_return_pct"])
     assert res["stats"][0]["name"] == "Start"  # ordered as vectorbt reports them
     assert len(res["equity"]["index"]) == len(res["equity"]["values"]) > 0
     assert len(res["equity"]["benchmark"]) == len(res["equity"]["values"])
     assert res["equity"]["benchmark"][0] == res["equity"]["values"][0]
     assert res["metrics"]["trades"] == len(res["trades"])
-    assert {"entry_ts", "exit_ts", "pnl", "return"} <= set(res["trades"][0])
+    assert {"symbol", "entry_ts", "exit_ts", "pnl", "return"} <= set(res["trades"][0])
     assert res["spec"]["params"] == {"fast": 10, "slow": 30, "init_cash": 10_000.0, "fees": 0.001}
 
 

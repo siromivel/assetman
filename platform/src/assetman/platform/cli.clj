@@ -24,7 +24,8 @@ Commands:
   ingest-runs                 recent ingest runs
   dlq [list|retry] [ID...]    inspect / replay the dead-letter queue
   strategies                  strategies and their parameters
-  backtest STRATEGY SYMBOL    run a backtest (deduplicated; auto-ingests missing data)
+  backtest STRATEGY SYMBOL... run a backtest; several tickers form one portfolio
+                              (deduplicated; auto-ingests missing data)
   backtests [ID]              list past backtests, or show one
 
 Sources: yahoo (1d 1wk 1h), binance (1m 5m 15m 1h 4h 1d 1wk)
@@ -55,6 +56,11 @@ Run `platform <command> --help` for options.")
                       :update-fn (fn [m kv] (let [[k v] (str/split kv #"=" 2)]
                                               (assoc m (keyword k) (or (parse-long v) (parse-double v)
                                                                        ({"true" true "false" false} v) v))))]
+                     ["-w" "--weight TICKER=WEIGHT" "Portfolio weight (repeatable; default equal)"
+                      :multi true :default {}
+                      :update-fn (fn [m kv] (let [[k v] (str/split kv #"=" 2)]
+                                              (assoc m k (or (some-> v parse-double) v))))]
+                     [nil "--rebalance PERIOD" "weekly | monthly | quarterly | yearly (default never)"]
                      [nil "--offline" "Use synthetic prices (no data store)"]])})
 
 (defn- table [ks rows]
@@ -88,17 +94,33 @@ Run `platform <command> --help` for options.")
           :interval (:interval run) :last_requested_at (:last_requested_at run)}
          (select-keys metrics [:total_return_pct :sharpe :max_drawdown_pct :trades])))
 
-(defn- backtest [sys [strategy symbol] {:keys [source interval start end param offline]}]
-  (when-not (and strategy symbol)
-    (throw (ex-info "usage: backtest STRATEGY SYMBOL [--source yahoo --interval 1d -p fast=10]"
+(defn- print-assets [assets]
+  (when (< 1 (count assets))
+    (println)
+    (pp/print-table [:symbol :weight :trades :pnl :contribution_pct :exposure_pct :buy_hold_return_pct]
+                    (for [a assets]
+                      (-> a
+                          (update :weight #(format "%.1f%%" (* 100 (double %))))
+                          (update :pnl #(format "%.2f" (double %)))
+                          (update :contribution_pct #(format "%.2f" (double %)))
+                          (update :exposure_pct #(format "%.1f" (double %)))
+                          (update :buy_hold_return_pct #(format "%.2f" (double %))))))))
+
+(defn- backtest [sys [strategy & symbols] {:keys [source interval start end param weight rebalance offline]}]
+  (when-not (and strategy (seq symbols))
+    (throw (ex-info (str "usage: backtest STRATEGY SYMBOL... [--source yahoo --interval 1d -p fast=10 "
+                         "-w SPY=60 -w TLT=40 --rebalance monthly]")
                     {:usage true})))
-  (let [run (backtests/submit! sys {:strategy strategy :symbols [symbol] :source source
+  (let [run (backtests/submit! sys {:strategy strategy :symbols (vec symbols) :source source
                                     :interval interval :start start :end end
+                                    :weights weight :rebalance rebalance
                                     :params param :offline (boolean offline)}
                                {:wait-ms (* 60 60 1000) :result? true})]
     (println (str "run " (:id run) (when (:cached? run) " (cached)")))
     (if (= "done" (:status run))
-      (do (print-stats (get-in run [:result :stats])) 0)
+      (do (print-stats (get-in run [:result :stats]))
+          (print-assets (get-in run [:result :assets]))
+          0)
       (do (println (str "status: " (:status run) " " (:error run))) 1))))
 
 (defn- show-backtests [sys [id] opts]
@@ -106,6 +128,7 @@ Run `platform <command> --help` for options.")
     (if-let [run (backtests/get-run sys id {:result? true})]
       (do (pp/pprint (dissoc run :result :worker))
           (some-> run :result :stats print-stats)
+          (some-> run :result :assets print-assets)
           0)
       (do (println "no such backtest" id) 1))
     (do (table [:id :status :strategy :symbols :interval :total_return_pct :sharpe :max_drawdown_pct

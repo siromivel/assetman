@@ -30,6 +30,7 @@
   (let [sys {:engine (stub/stub (stub/new-state)) :sources system/sources}]
     (is (= {:strategy "ma_crossover" :symbols ["SPY"] :source "yahoo" :interval "1d"
             :start "2024-01-01T00:00:00" :end nil :offline false
+            :weights {"SPY" 1.0} :rebalance nil
             :params {"fast" 10 "slow" 50 "fees" 0.001}}
            (bt/normalize sys (assoc req :start "2024-01-01" :params {:fast 10.0}))))
     (testing "explicit defaults and implicit defaults are the same run"
@@ -39,12 +40,51 @@
       (doseq [bad [(assoc req :strategy "nope")
                    (assoc req :params {:fsat 1})
                    (assoc req :params {:fast 1.5})
-                   (assoc req :symbols ["A" "B"])
+                   (assoc req :symbols [])
+                   (assoc req :symbols ["SPY" "spy"])
+                   (assoc req :symbols ["SPY" "nope:BTC"])
+                   (assoc req :symbols ["A" "B"] :weights {:A 1})
+                   (assoc req :symbols ["A" "B"] :weights {:A 1 :B 0})
+                   (assoc req :symbols ["A" "B"] :weights {:A 1 :B 1 :C 1})
+                   (assoc req :rebalance "hourly")
                    (assoc req :interval "7m")
                    (assoc req :start "last tuesday")]]
         (is (= :bad-request (:type (ex-data (try (bt/normalize sys bad) nil
                                                  (catch clojure.lang.ExceptionInfo e e)))))
             (pr-str bad))))))
+
+(deftest normalize-portfolios
+  (let [sys {:engine (stub/stub (stub/new-state)) :sources system/sources}
+        n #(bt/normalize sys (merge req %))]
+    (testing "tickers are canonical and order-independent"
+      (let [a (n {:symbols ["qqq" "SPY" "binance:btcusdt" "yahoo:IWM"]})]
+        (is (= ["IWM" "QQQ" "SPY" "binance:BTCUSDT"] (:symbols a)))
+        (is (= a (n {:symbols ["binance:BTCUSDT" "IWM" "SPY" "QQQ"]})))
+        (is (= {"IWM" 0.25 "QQQ" 0.25 "SPY" 0.25 "binance:BTCUSDT" 0.25} (:weights a)))))
+    (testing "weights are normalized, so 60/40 and 0.6/0.4 are the same run"
+      (is (= {"SPY" 0.6 "TLT" 0.4} (:weights (n {:symbols ["SPY" "TLT"] :weights {:SPY 60 :TLT 40}}))))
+      (is (= (n {:symbols ["SPY" "TLT"] :weights {:SPY 60 :TLT 40}})
+             (n {:symbols ["TLT" "SPY"] :weights {"tlt" 0.4 "SPY" 0.6}})))
+      (is (= (n {:symbols ["SPY" "TLT"]}) (n {:symbols ["SPY" "TLT"] :weights {:SPY 2 :TLT 2}}))))
+    (is (= "monthly" (:rebalance (n {:symbols ["SPY" "TLT"] :rebalance "monthly"}))))
+    (is (nil? (:rebalance (n {:rebalance ""}))))))
+
+(deftest portfolio-fingerprints-every-series
+  (let [state (stub/new-state)
+        sys (sys-with-data state)
+        btc {:source "binance" :symbol "BTCUSDT" :interval "1d"}]
+    (store/write-bars! (:data-dir sys) btc (bars "2024-01-01" 60 50000.0))
+    (catalog/upsert-series! (:catalog sys) btc (store/series-stats (:data-dir sys) btc))
+    (let [run (bt/submit! sys (assoc req :symbols ["SPY" "binance:BTCUSDT"] :weights {:SPY 3 "binance:BTCUSDT" 1})
+                          wait)
+          spec (-> @state :calls first)]
+      (is (= "done" (:status run)))
+      (is (= #{:SPY :binance:BTCUSDT} (set (keys (:data run)))))
+      (is (= ["SPY" "binance:BTCUSDT"] (:symbols spec)))
+      (is (= {"SPY" 0.75 "binance:BTCUSDT" 0.25} (:weights spec)))
+      (testing "filtering by a ticker finds portfolios containing it, under any source"
+        (is (= [(:id run)] (map :id (bt/list-runs sys {:symbol "btcusdt"}))))
+        (is (= [(:id run)] (map :id (bt/list-runs sys {:symbol "SPY"}))))))))
 
 (deftest identical-requests-are-deduplicated
   (let [state (stub/new-state)

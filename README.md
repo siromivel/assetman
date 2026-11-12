@@ -17,8 +17,9 @@ The platform talks to the engine only through **one small contract**:
 ```
 describe_strategies() -> [{name, doc, params: [{name, type, default}]}]
 code_version()        -> str
-run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values, benchmark}, trades}
-spec = {strategy, symbols, source?, interval?, start?, end?, params?, offline?, data_dir?}
+run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values, benchmark},
+                          assets: [{symbol, weight, pnl, contribution_pct, …}], trades}
+spec = {strategy, symbols, source?, interval?, start?, end?, weights?, rebalance?, params?, offline?, data_dir?}
 ```
 
 - Python: `assetman.api` (`engine/src/assetman/api.py`). Plain, JSON-safe data in and out.
@@ -27,7 +28,31 @@ spec = {strategy, symbols, source?, interval?, start?, end?, params?, offline?, 
   or a future Go/Rust engine) can implement the same protocol.
 
 New strategies go in `engine/src/assetman/strategies/` and get registered in
-`STRATEGIES` in `api.py`.
+`STRATEGIES` in `api.py`. A strategy is `fn(close, **params) -> position mask`: a boolean
+DataFrame, one column per asset, True where it wants to be long. Sizing and allocation
+belong to the portfolio builder (`engine/src/assetman/portfolio.py`), so every strategy
+works on one ticker or many.
+
+## Portfolios
+
+A run with several tickers is **one portfolio with shared cash**:
+
+- **Weights:** each asset has a target weight, equal by default and always normalized
+  to sum to 1, so `SPY=60, TLT=40` is the same run as `SPY=0.6, TLT=0.4`.
+- **Sleeves:** while the strategy is long an asset, the portfolio holds that asset's weight of
+  its total value in it. While the strategy is flat, that slice sits in cash.
+- **Orders:** orders go in only when an asset's signal changes. With `rebalance`
+  (`weekly`, `monthly`, `quarterly` or `yearly`), held positions are also reset to their
+  targets on the first bar of each period. Sells execute before buys within a bar.
+- **Mixed feeds:** `binance:BTCUSDT` overrides the run's default source for one ticker.
+  Bars are aligned on the timestamps every asset has, so crypto weekends drop out next to equities.
+- **Benchmark:** buy & hold of the same weights, with no fees and no rebalancing.
+- **Per-asset breakdown:** results list each asset's PnL, its contribution to the total return
+  (these add up), trades, time in market, and its own buy & hold return.
+- `buy_and_hold` + weights + `rebalance` gives a static allocation, e.g. a monthly-rebalanced 60/40.
+
+Tickers are upper-cased and sorted for run identity, so ticker order doesn't create new runs.
+A single ticker is a one-asset portfolio and gives the same numbers as before.
 
 ## Data layer (ETL)
 
@@ -163,6 +188,8 @@ mise run platform -- mcp                 # MCP server on stdio
 mise run platform -- strategies
 mise run platform -- backtest ma_crossover SPY --start 2018-01-01 -p fast=10 -p slow=40
 mise run platform -- backtest ma_crossover BTCUSDT --source binance --interval 1h
+mise run platform -- backtest buy_and_hold SPY TLT -w SPY=60 -w TLT=40 --rebalance monthly
+mise run platform -- backtest ma_crossover SPY QQQ binance:ETHUSDT --start 2018-01-01
 mise run platform -- backtests          # the registry; `backtests ID` shows one run
 mise run platform -- ingest-runs
 mise run py:backtest -- SPY QQQ --sweep   # reads the same store
@@ -174,6 +201,7 @@ mise run py:backtest -- SPY QQQ --sweep   # reads the same store
 engine/                 Python package `assetman`
   src/assetman/api.py   engine contract + strategy registry
   src/assetman/data.py  reads the parquet store + synthetic GBM prices
+  src/assetman/portfolio.py  positions + weights → shared-cash portfolio
   src/assetman/strategies/
 platform/               Clojure project (deps.edn)
   src/assetman/platform/engine.clj   Engine protocol + libpython-clj bridge

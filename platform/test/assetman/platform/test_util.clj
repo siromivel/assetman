@@ -19,13 +19,14 @@
   ([sources] (system/open {:data-dir (temp-dir) :sources sources})))
 
 (defn seeded-system
-  "System with the stub engine and 30 daily SPY bars already stored."
+  "System with the stub engine and 30 daily bars each of yahoo SPY and QQQ stored."
   []
-  (let [sys (system/open {:data-dir (temp-dir) :engine (stub/stub (stub/new-state))})
-        series {:source "yahoo" :symbol "SPY" :interval "1d"}]
-    (store/write-bars! (:data-dir sys) series
-                       (for [i (range 30)]
-                         {:ts (.atStartOfDay (.plusDays (LocalDate/parse "2024-01-01") i))
-                          :open 1.0 :high 1.0 :low 1.0 :close 1.0 :adj-close nil :volume 1.0}))
-    (catalog/upsert-series! (:catalog sys) series (store/series-stats (:data-dir sys) series))
+  (let [sys (system/open {:data-dir (temp-dir) :engine (stub/stub (stub/new-state))})]
+    (doseq [sym ["SPY" "QQQ"]
+            :let [series {:source "yahoo" :symbol sym :interval "1d"}]]
+      (store/write-bars! (:data-dir sys) series
+                         (for [i (range 30)]
+                           {:ts (.atStartOfDay (.plusDays (LocalDate/parse "2024-01-01") i))
+                            :open 1.0 :high 1.0 :low 1.0 :close 1.0 :adj-close nil :volume 1.0}))
+      (catalog/upsert-series! (:catalog sys) series (store/series-stats (:data-dir sys) series)))
     sys))
