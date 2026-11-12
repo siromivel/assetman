@@ -1,0 +1,100 @@
+(ns assetman.platform.walkforward-test
+  (:require [assetman.platform.backtests :as bt]
+            [assetman.platform.catalog :as catalog]
+            [assetman.platform.lockbox :as lockbox]
+            [assetman.platform.stub-engine :as stub]
+            [assetman.platform.test-util :refer [seeded-system]]
+            [assetman.platform.walkforward :as wf]
+            [clojure.test :refer [deftest is testing]])
+  (:import (java.time LocalDate)))
+
+(defn- bad-request [f]
+  (try (f) nil
+       (catch clojure.lang.ExceptionInfo e
+         (when (= :bad-request (:type (ex-data e))) (ex-message e)))))
+
+(defn- d [s] (LocalDate/parse s))
+
+(deftest windows
+  (is (= "P3Y" (str (wf/parse-period "3y"))))
+  (is (= "P18M" (str (wf/parse-period " 18m"))))
+  (is (= "P14D" (str (wf/parse-period "2w"))))
+  (doseq [bad ["3" "y" "0d" "3x" nil]] (is (bad-request #(wf/parse-period bad)) (pr-str bad)))
+  (testing "rolling: fixed train length, tests tile the rest, a final train-only fold"
+    (is (= [{:train ["2020-01-01" "2022-01-01"] :test ["2022-01-01" "2023-01-01"]}
+            {:train ["2021-01-01" "2023-01-01"] :test ["2023-01-01" "2024-01-01"]}
+            {:train ["2022-01-01" "2024-01-01"] :test ["2024-01-01" "2024-06-01"]}
+            {:train ["2022-06-01" "2024-06-01"] :test nil}]
+           (wf/folds (d "2020-01-01") (d "2024-06-01") (wf/parse-period "2y") (wf/parse-period "1y") false))))
+  (testing "anchored trains from the start; a sliver of a last test window is dropped"
+    (is (= [{:train ["2020-01-01" "2022-01-01"] :test ["2022-01-01" "2023-01-01"]}
+            {:train ["2020-01-01" "2023-01-20"] :test nil}]
+           (wf/folds (d "2020-01-01") (d "2023-01-20") (wf/parse-period "2y") (wf/parse-period "1y") true))))
+  (is (bad-request #(wf/folds (d "2020-01-01") (d "2021-01-01") (wf/parse-period "1y") (wf/parse-period "1m") false))))
+
+(deftest stitching-chains-folds
+  (let [{:keys [equity metrics]}
+        (wf/stitch [{:equity {:index ["a" "b"] :values [10000.0 11000.0] :benchmark [10000.0 10500.0]}
+                     :metrics {:periods_per_year 252.0 :trades 1}}
+                    {:equity {:index ["c" "d"] :values [10000.0 9000.0] :benchmark [10000.0 10000.0]}
+                     :metrics {:periods_per_year 252.0 :trades 2}}]
+                   10000)]
+    (is (= ["a" "b" "c" "d"] (:index equity)))
+    (is (= [10000.0 11000.0 11000.0 9900.0] (:values equity)))
+    (is (= [10000.0 10500.0 10500.0 10500.0] (:benchmark equity)))
+    (is (< (Math/abs (- -1.0 (:total_return_pct metrics))) 1e-9))
+    (is (< (Math/abs (- 5.0 (:benchmark_return_pct metrics))) 1e-9))
+    (is (< (Math/abs (- 10.0 (:max_drawdown_pct metrics))) 1e-9))
+    (is (= 3 (:trades metrics)))
+    (is (= 4 (:n_obs metrics)))))
+
+(def ^:private req {:strategy "ma_crossover" :symbols ["SPY"] :grid {:fast [5 10]} :train "10d" :test "5d"})
+
+(deftest walk-forward-end-to-end
+  (let [state (stub/new-state)
+        sys (seeded-system state)
+        r (wf/submit! sys req {:wait-ms 20000})]
+    (is (= "done" (:status r)) (pr-str (:error r)))
+    (is (= {:train "10d" :test "5d" :anchored false :select_by "sharpe"
+            :start "2024-01-01" :end "2024-01-31" :grid [{:param "fast" :values [5 10]}]}
+           (:config r)))
+    (is (= [["2024-01-11" "2024-01-16"] ["2024-01-16" "2024-01-21"] ["2024-01-21" "2024-01-26"]
+            ["2024-01-26" "2024-01-31"] nil]
+           (map :test (:folds r))))
+    (testing "every fold picked params on its train window and ran them on its test window"
+      (doseq [f (butlast (:folds r))]
+        (is (= "done" (:sweep_status f) (:test_status f)))
+        (is (contains? #{5 10} (get-in f [:pick :params :fast])))
+        (let [t (bt/get-run sys (:test_run f))]
+          (is (true? (get-in t [:spec :walk_forward])))
+          (is (= (str (first (:test f)) "T00:00:00") (get-in t [:spec :start])))
+          (is (= (get-in f [:pick :params :fast]) (get-in t [:spec :params :fast]))))))
+    (testing "the final fold is the current pick, with no test"
+      (is (some? (:pick (last (:folds r)))))
+      (is (nil? (:test_run (last (:folds r))))))
+    (testing "stitched out-of-sample result"
+      (is (= 4 (count (get-in r [:equity :values]))) "stub runs have one bar each")
+      (is (number? (get-in r [:metrics :total_return_pct])))
+      (is (= 4 (get-in r [:metrics :n_obs])))
+      (is (contains? r :selection) "nil here: flat stub curves have no Sharpe to deflate"))
+    (testing "test runs aren't variants; train cells are"
+      (is (= 10 (count (catalog/backtest-family (:catalog sys) {:strategy "ma_crossover" :symbols ["SPY"]
+                                                                :interval "1d" :source "yahoo"})))))
+    (testing "resubmitting returns the same analysis without new runs"
+      (let [n (count (:calls @state))]
+        (is (= (:id r) (:id (wf/submit! sys req {:wait-ms 20000}))))
+        (is (= n (count (:calls @state))))))
+    (is (= [(:id r)] (map :id (wf/list-walk-forwards sys {}))))))
+
+(deftest walk-forward-respects-the-lockbox-and-validates
+  (let [sys (seeded-system)]
+    (lockbox/reserve! sys "2024-01-21" {})
+    (let [r (wf/submit! sys req {:wait-ms 20000})]
+      (is (= "2024-01-21" (get-in r [:config :end])))
+      (is (= ["2024-01-16" "2024-01-21"] (:test (last (butlast (:folds r))))))
+      (is (= "research" (get-in (bt/get-run sys (get-in (last (:folds r)) [:pick :run])) [:holdout :period]))
+          "the current pick is a research run, ready to evaluate on the holdout"))
+    (is (re-find #"too short" (bad-request #(wf/submit! sys (assoc req :train "1y") {}))))
+    (is (re-find #"select_by" (bad-request #(wf/submit! sys (assoc req :select_by "luck") {}))))
+    (is (re-find #"invalid window" (bad-request #(wf/submit! sys (assoc req :test "soon") {}))))
+    (is (re-find #"fast=150: fast too large" (bad-request #(wf/submit! sys (assoc req :grid {:fast [150 200]}) {}))))))

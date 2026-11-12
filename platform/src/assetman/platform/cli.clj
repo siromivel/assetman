@@ -8,6 +8,7 @@
             [assetman.platform.mcp :as mcp]
             [assetman.platform.sweeps :as sweeps]
             [assetman.platform.system :as system]
+            [assetman.platform.walkforward :as walkforward]
             [assetman.platform.universes :as universes]
             [clojure.pprint :as pp]
             [clojure.string :as str]
@@ -35,6 +36,9 @@ Commands:
   sweep STRATEGY SYMBOL... -g fast=5,10,20 -g slow=50:200:50
                               backtest every combination of param values (lo:hi:step inclusive)
   sweeps [ID]                 list past sweeps, or show one
+  walkforward STRATEGY SYMBOL... -g ... --train 3y --test 1y [--anchored]
+                              re-tune on each train window, trade the next; out-of-sample result
+  walkforwards [ID]           list past walk-forward analyses, or show one
   lockbox [show|set DATE|clear|evaluate RUN_ID]
                               holdout period hidden from research; evaluate a chosen run on it
 
@@ -63,6 +67,7 @@ Run `platform <command> --help` for options.")
    "lockbox" [[nil "--force" "set: accept that finished runs already read this data"]
               [nil "--note TEXT" "set: why this date"]]
    "sweeps" [["-n" "--limit N" "How many" :default 20 :parse-fn parse-long]]
+   "walkforwards" [["-n" "--limit N" "How many" :default 20 :parse-fn parse-long]]
    "backtest" (into series-opts
                     [["-s" "--source SOURCE" "Data source" :default "yahoo"]
                      ["-p" "--param KEY=VALUE" "Strategy/portfolio param (repeatable)"
@@ -83,6 +88,13 @@ Run `platform <command> --help` for options.")
   (conj (get command-opts "backtest")
         ["-g" "--grid PARAM=VALUES" "Swept param: 5,10,20 or lo:hi:step (repeatable; first varies slowest)"
          :multi true :default [] :update-fn conj]))
+
+(def ^:private walkforward-opts
+  (into sweep-opts
+        [[nil "--train PERIOD" "Train window: 3y, 18m, 26w, 90d"]
+         [nil "--test PERIOD" "Test window (and step between folds)"]
+         [nil "--anchored" "Train from the start of the range each fold (expanding window)"]
+         [nil "--select-by METRIC" "sharpe (default) | total_return_pct | sortino"]]))
 
 (defn- table [ks rows]
   (if (seq rows) (pp/print-table ks rows) (println "(none)")))
@@ -128,12 +140,14 @@ Run `platform <command> --help` for options.")
                           (update :buy_hold_return_pct #(format "%.2f" (double %))))))))
 
 (defn- print-bias [{:keys [bias]} selection]
-  (let [{:keys [lookahead warmup coverage survivorship]} bias]
+  (let [{:keys [lookahead warmup coverage survivorship settle]} bias]
     (println)
     (println (str "lookahead check: " (if (:passed lookahead) "passed" "FAILED")
                   " (" (count (:checkpoints lookahead)) " checkpoints)"))
     (doseq [{:keys [ticker series needed available]} (filter :short warmup)]
       (println (str "warmup short: " ticker " " series " has " available " of " needed " bars before start")))
+    (when (and (:path_dependent settle) (not (:settled settle)))
+      (println "state may not have settled: positions at the start depend on history before the warmup"))
     (doseq [{:keys [ticker last]} (filter :ends_early coverage)]
       (println (str "data ends early: " ticker " (last bar " last "; position closed there)")))
     (when (seq (:excluded_missing_data survivorship))
@@ -187,10 +201,10 @@ Run `platform <command> --help` for options.")
 
 (defn- fmt [x] (cond (nil? x) "–" (integer? x) (str x) (number? x) (format "%.2f" (double x)) :else (str x)))
 
-(defn- print-selection [{:keys [trials psr dsr expected_max_sharpe]} ppy]
+(defn- print-selection [{:keys [trials psr dsr expected_max_sharpe trials-label]} ppy]
   (when trials
-    (println (format "selection: %d variant(s) tried on this data; P(Sharpe>0)=%.2f, deflated=%.2f%s"
-                     trials (double (or psr 0)) (double (or dsr 0))
+    (println (format "selection: %d %s(s) tried on this data; P(Sharpe>0)=%.2f, deflated=%.2f%s"
+                     trials (or trials-label "variant") (double (or psr 0)) (double (or dsr 0))
                      (if (and expected_max_sharpe ppy)
                        (format " (best of %d lucky variants would show Sharpe ~%.2f)"
                                trials (* expected_max_sharpe (Math/sqrt ppy)))
@@ -243,6 +257,60 @@ Run `platform <command> --help` for options.")
                  {:id id :strategy strategy :symbols (str/join "," symbols) :interval interval
                   :cells (reduce + (vals counts)) :status status
                   :best_sharpe (fmt (get-in best [:metrics :sharpe])) :last_requested_at last_requested_at}))
+        0)))
+
+(defn- print-walk-forward [{:keys [id config folds status error metrics in_sample efficiency selection spec]}]
+  (println (str "walk-forward " id " · " (:strategy spec) " " (str/join "," (:symbols spec)) " " (:interval spec)
+                " · train " (:train config) (when (:anchored config) " (anchored)") ", test " (:test config)
+                ", pick by " (:select_by config) " · " (:start config) " → " (:end config) " · " status
+                (when error (str " — " error))))
+  (pp/print-table [:train :test :pick :is_sharpe :oos_sharpe :oos_return_pct :status]
+                  (for [{:keys [train test pick test_metrics sweep_status test_status]} folds]
+                    {:train (str/join " → " train) :test (if test (str/join " → " test) "(current pick)")
+                     :pick (str/join " " (for [[k v] (:params pick)] (str (name k) "=" v)))
+                     :is_sharpe (fmt (get-in pick [:metrics :sharpe]))
+                     :oos_sharpe (fmt (:sharpe test_metrics)) :oos_return_pct (fmt (:total_return_pct test_metrics))
+                     :status (or test_status sweep_status)}))
+  (when metrics
+    (println)
+    (println (str "out-of-sample: return " (fmt (:total_return_pct metrics)) "% (buy & hold "
+                  (fmt (:benchmark_return_pct metrics)) "%), Sharpe " (fmt (:sharpe metrics))
+                  ", max drawdown " (fmt (:max_drawdown_pct metrics)) "%"))
+    (println (str "in-sample Sharpe of the picks (mean): " (fmt (:mean_sharpe in_sample))
+                  (when efficiency (str "; out-of-sample keeps " (fmt (* 100 efficiency)) "% of it"))))
+    (print-selection (assoc selection :trials-label "walk-forward") (:periods_per_year metrics))
+    (when-let [run (get-in (last folds) [:pick :run])]
+      (println (str "current pick: run " run " — `platform lockbox evaluate " run "` to test it on the holdout")))))
+
+(defn- walk-forward [sys [strategy & symbols]
+                     {:keys [grid train test anchored select-by source interval start end param weight rebalance
+                             offline universe missing-data]}]
+  (when-not (and strategy (or (seq symbols) universe) (seq grid) train test)
+    (throw (ex-info "usage: walkforward STRATEGY SYMBOL... -g fast=5:50:5 --train 3y --test 1y [--anchored]"
+                    {:usage true})))
+  (let [r (walkforward/submit! sys {:strategy strategy :symbols (vec symbols) :source source
+                                    :interval interval :start start :end end
+                                    :weights weight :rebalance rebalance
+                                    :universe universe :missing_data missing-data
+                                    :params param :offline (boolean offline)
+                                    :grid (sweeps/parse-grid (str/join ";" grid))
+                                    :train train :test test :anchored (boolean anchored) :select_by select-by}
+                               {:wait-ms (* 12 60 60 1000)})]
+    (print-walk-forward r)
+    (if (= "done" (:status r)) 0 1)))
+
+(defn- show-walk-forwards [sys [id] opts]
+  (if id
+    (if-let [r (walkforward/get-walk-forward sys id)]
+      (do (print-walk-forward r) 0)
+      (do (println "no such walk-forward" id) 1))
+    (do (table [:id :strategy :symbols :interval :train :test :status :oos_sharpe :oos_return_pct :last_requested_at]
+               (for [{:keys [id strategy symbols interval config status metrics last_requested_at]}
+                     (walkforward/list-walk-forwards sys opts)]
+                 {:id id :strategy strategy :symbols (str/join "," symbols) :interval interval
+                  :train (:train config) :test (:test config) :status status
+                  :oos_sharpe (fmt (:sharpe metrics)) :oos_return_pct (fmt (:total_return_pct metrics))
+                  :last_requested_at last_requested_at}))
         0)))
 
 (defn- print-lockbox [{:keys [lockbox evaluations]}]
@@ -315,7 +383,7 @@ Run `platform <command> --help` for options.")
   "CLI entry point returning an exit code (REPL-friendly; -main exits with it)."
   [& args]
   (let [[cmd & more] args
-        spec (if (= "sweep" cmd) sweep-opts (get command-opts cmd))]
+        spec (case cmd "sweep" sweep-opts "walkforward" walkforward-opts (get command-opts cmd))]
     (if (or (nil? spec) (#{"-h" "--help"} cmd))
       (do (println usage-text) (if (nil? cmd) 1 0))
       (let [{:keys [options arguments errors summary]}
@@ -341,6 +409,8 @@ Run `platform <command> --help` for options.")
                 "backtest" (backtest sys arguments options)
                 "sweep" (sweep sys arguments options)
                 "sweeps" (show-sweeps sys arguments options)
+                "walkforward" (walk-forward sys arguments options)
+                "walkforwards" (show-walk-forwards sys arguments options)
                 "lockbox" (lockbox-cmd sys arguments options)))
             (catch clojure.lang.ExceptionInfo e
               (binding [*out* *err*]

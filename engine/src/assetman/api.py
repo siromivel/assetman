@@ -43,9 +43,20 @@ import vectorbt as vbt
 from assetman import portfolio
 from assetman.data import DURATION, bar_times, load_ohlcv, synthetic_ohlcv
 from assetman.strategies import load_plugins, plugin_files
-from assetman.strategy import Data, Strategy, check_lookahead, evaluate
+from assetman.strategy import Data, Strategy, check_lookahead, check_settled, evaluate
 
 load_plugins()
+
+# Extra history loaded beyond a strategy's declared warmup so stateful strategies
+# (held until an opposite signal) have settled by the start: about a year of bars,
+# at least the warmup again, at most this many.
+SETTLE_MAX_BARS = 5000
+
+
+def settle_bars(interval: str, warmup: int) -> int:
+    year = math.ceil(pd.Timedelta(days=365) / DURATION[interval])
+    return max(warmup, min(SETTLE_MAX_BARS, year))
+
 
 # Supported intervals -> nominal frequency (a fallback; stats annualize from the bars).
 FREQ = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h", "1d": "1D", "1wk": "7D"}
@@ -124,8 +135,11 @@ class SeriesPlan:
     last: pd.Timestamp | None  # last bar read
     bars: int
     warmup_needed: int
-    warmup_available: int
+    warmup_available: int  # history before the start actually loaded (warmup + settle)
     missing: bool  # nothing stored for this series
+    settle_needed: int = 0  # extra bars beyond the warmup, for stateful strategies
+    warm_first: pd.Timestamp | None = None  # first bar with only the declared warmup
+    half_first: pd.Timestamp | None = None  # first bar with warmup + half the settle
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -139,6 +153,7 @@ class SeriesPlan:
             "bars": self.bars,
             "warmup_needed": self.warmup_needed,
             "warmup_available": self.warmup_available,
+            "settle_needed": self.settle_needed,
             "missing": self.missing,
         }
 
@@ -188,6 +203,7 @@ def _plan(spec: dict[str, Any], strat: Strategy) -> list[SeriesPlan]:
             times = _times(spec, source, symbol, iv)
             # extra intervals need at least the bar that closed before the run starts
             needed = warm.get(alias, 0) + (0 if alias == "base" else 1)
+            settle = settle_bars(iv, needed)
             if len(times) == 0:
                 plans.append(
                     SeriesPlan(alias, ticker, source, symbol, iv, None, None, 0, needed, 0, True)
@@ -195,7 +211,7 @@ def _plan(spec: dict[str, Any], strat: Strategy) -> list[SeriesPlan]:
                 continue
             before_end = times if end is None else times[times < end]
             pos = 0 if start is None else int(np.searchsorted(times, start, side="left"))
-            first_i = max(0, pos - needed)
+            first_i = max(0, pos - needed - settle)
             used = before_end[first_i:]
             plans.append(
                 SeriesPlan(
@@ -210,6 +226,11 @@ def _plan(spec: dict[str, Any], strat: Strategy) -> list[SeriesPlan]:
                     needed,
                     pos - first_i,
                     False,
+                    settle,
+                    times[max(0, pos - needed)] if pos - needed < len(times) else None,
+                    times[max(0, pos - needed - settle // 2)]
+                    if pos - needed - settle // 2 < len(times)
+                    else None,
                 )
             )
     return plans
@@ -340,6 +361,14 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
     if run.sum() < 2:
         raise ValueError("fewer than 2 bars in the requested range")
     ri = index[run]
+    settle = check_settled(
+        strat,
+        data,
+        raw,
+        ri,
+        {(p.alias, p.ticker): p.warm_first for p in plans if p.warm_first is not None},
+        {(p.alias, p.ticker): p.half_first for p in plans if p.half_first is not None},
+    )
     close = data.close.where(data.available).loc[ri]
     available = data.available.loc[ri]
     pf = portfolio.simulate(
@@ -405,7 +434,7 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
             },
             "assets": _assets(pf, close, available, target.loc[ri], weights, pp["init_cash"]),
             "trades": _trades(pf),
-            "bias": _bias(spec, plans, lookahead, available, excluded, strat),
+            "bias": _bias(spec, plans, lookahead, available, excluded, strat) | {"settle": settle},
         }
     )
 
@@ -436,6 +465,7 @@ def _bias(spec, plans, lookahead, available, excluded, strat) -> dict[str, Any]:
             "interval": p.interval,
             "needed": p.warmup_needed,
             "available": p.warmup_available,
+            "settle": p.settle_needed,
             "short": p.warmup_available < p.warmup_needed,
         }
         for p in plans

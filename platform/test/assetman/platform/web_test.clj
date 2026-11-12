@@ -121,3 +121,24 @@
           (is (str/includes? hpage "class=\"tag\">holdout")))
         (is (str/includes? (body (app (mock/request :get loc))) "Evaluated on the holdout"))))
     (is (= 404 (:status (app (mock/request :get "/sweeps/nope")))))))
+
+(deftest walk-forward-pages
+  (let [app (api/handler (seeded-system))
+        r (submit app {"strategy" "ma_crossover" "symbols" "SPY" "grid" "fast=5,10" "train" "10d" "test" "5d"})
+        loc (get-in r [:headers "Location"])]
+    (is (re-matches #"/walk-forwards/[0-9a-f]{24}" loc))
+    (let [page (loop [n 0]
+                 (let [page (body (app (mock/request :get loc)))]
+                   (if (and (str/includes? page "http-equiv=\"refresh\"") (< n 100))
+                     (do (Thread/sleep 100) (recur (inc n)))
+                     page)))]
+      (is (str/includes? page "Out-of-sample return"))
+      (is (str/includes? page "Out-of-sample by construction"))
+      (is (str/includes? page "Current pick"))
+      (is (str/includes? page "id=\"equity-data\""))
+      (is (= 5 (count (re-seq #"href=\"/sweeps/[0-9a-f]{24}\">2024" page))) "every train window links its sweep")
+      (is (str/includes? page "train=10d")))
+    (is (str/includes? (body (app (mock/request :get "/walk-forwards"))) "train 10d · test 5d"))
+    (is (= 400 (:status (submit app {"strategy" "ma_crossover" "symbols" "SPY" "grid" "fast=5,10"
+                                     "train" "1y" "test" "5d"}))))
+    (is (= 404 (:status (app (mock/request :get "/walk-forwards/nope")))))))

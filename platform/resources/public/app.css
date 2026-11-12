@@ -258,3 +258,6 @@ table.heatmap .star { position: absolute; top: 1px; right: 4px; font-size: 10px;
 :root[data-theme="dark"] .hm-m4 { background: #f1aea8; color: #0b0b0b; }
 .tooltip.cell-tip { white-space: pre-line; position: fixed; min-width: 0; }
 section[id] { scroll-margin-top: 64px; }
+.wf-row { margin-top: 12px; align-items: flex-end; }
+.wf-row input[type="text"] { width: 80px; }
+.wf-row .hint.grow { flex: 1 1 240px; align-self: center; }

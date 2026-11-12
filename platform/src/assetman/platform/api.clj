@@ -10,9 +10,10 @@
             [assetman.platform.lockbox :as lockbox]
             [assetman.platform.mcp :as mcp]
             [assetman.platform.schemas :refer [BacktestRequest IngestRequest LockboxRequest RunFilters SweepRequest
-                                               UniverseRequest]]
+                                               UniverseRequest WalkForwardRequest]]
             [assetman.platform.sweeps :as sweeps]
             [assetman.platform.universes :as universes]
+            [assetman.platform.walkforward :as walkforward]
             [assetman.platform.web :as web]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
@@ -129,6 +130,36 @@
                        (if-let [sw (sweeps/get-sweep sys id)]
                          (ok (sweep-view sw))
                          {:status 404 :body {:error (str "no sweep " id)}}))}}]
+
+    ["/walk-forwards"
+     {:get {:summary "Walk-forward analyses, most recently requested first"
+            :tags #{"walk-forward"}
+            :parameters {:query [:map [:limit {:optional true} [:int {:min 1 :max 500}]]]}
+            :handler (fn [{{q :query} :parameters}]
+                       (ok (mapv #(assoc % :links {:self (str "/api/walk-forwards/" (:id %))})
+                                 (walkforward/list-walk-forwards sys q))))}
+      :post {:summary "Walk-forward analysis: re-tune on each train window, trade the next test window"
+             :description (str "Per fold, sweeps `grid` on the train window, picks the best cell by `select_by` "
+                               "and runs it on the following test window. The test windows are stitched into "
+                               "one out-of-sample result. The last fold (no test) is the current pick. 202 while "
+                               "running; poll the link. Submitting the same request again resumes it.")
+             :tags #{"walk-forward"}
+             :parameters {:body (conj WalkForwardRequest Wait)}
+             :handler (fn [{{body :body} :parameters}]
+                        (let [r (walkforward/submit! sys (dissoc body :wait) {:wait-ms (* 1000 (:wait body 0))})]
+                          {:status (if (= "running" (:status r)) 202 200)
+                           :body (assoc r :links {:self (str "/api/walk-forwards/" (:id r))})}))}}]
+
+    ["/walk-forwards/:id"
+     {:get {:summary "One walk-forward: folds, picks, out-of-sample metrics and equity"
+            :tags #{"walk-forward"}
+            :parameters {:path [:map [:id :string]]
+                         :query [:map [:points {:optional true :description "thin the equity curve"}
+                                       [:int {:min 10}]]]}
+            :handler (fn [{{{:keys [id]} :path {:keys [points]} :query} :parameters}]
+                       (if-let [r (walkforward/get-walk-forward sys id {:max-points points})]
+                         (ok r)
+                         {:status 404 :body {:error (str "no walk-forward " id)}}))}}]
 
     ["/lockbox"
      {:get {:summary "The holdout period reserved from research, and how often it was evaluated"

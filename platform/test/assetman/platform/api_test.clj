@@ -100,3 +100,18 @@
           (is (= 1 (get-in h [:json :holdout :evaluation])))
           (is (= 1 (get-in (call app (mock/request :get "/api/lockbox")) [:json :evaluations]))))))
     (is (nil? (get-in (call app (mock/request :delete "/api/lockbox")) [:json :lockbox])))))
+
+(deftest walk-forward-api
+  (let [app (app)
+        r (call app (mock/json-body (mock/request :post "/api/walk-forwards")
+                                    {:strategy "ma_crossover" :symbols ["SPY"] :grid {:fast [5 10]}
+                                     :train "10d" :test "5d" :wait 30}))
+        id (get-in r [:json :id])]
+    (is (= 200 (:status r)))
+    (is (= "done" (get-in r [:json :status])))
+    (is (= 5 (count (get-in r [:json :folds]))))
+    (is (= id (get-in (call app (mock/request :get (str "/api/walk-forwards/" id))) [:json :id])))
+    (is (= [id] (map :id (:json (call app (mock/request :get "/api/walk-forwards"))))))
+    (is (= 400 (:status (call app (mock/json-body (mock/request :post "/api/walk-forwards")
+                                                  {:strategy "ma_crossover" :symbols ["SPY"] :grid {:fast [5]}
+                                                   :train "soon" :test "5d"})))))))
