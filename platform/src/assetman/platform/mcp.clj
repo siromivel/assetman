@@ -11,6 +11,8 @@
   (:require [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
+            [assetman.platform.ingest :as ingest]
+            [assetman.platform.refresh :as refresh]
             [assetman.platform.lockbox :as lockbox]
             [assetman.platform.schemas :as schemas]
             [assetman.platform.sweeps :as sweeps]
@@ -223,23 +225,38 @@ candidates.")
 
    {:name "list_series"
     :title "List stored data"
-    :description "Market-data series stored locally (source, symbol, interval) and their coverage."
+    :description (str "Market-data series stored locally (source, symbol, interval), their coverage and "
+                      "refresh state (stale, paused, last attempt, next attempt).")
     :inputSchema {:type "object" :properties {}}
     :annotations {:readOnlyHint true}
-    :handler (fn [{:keys [catalog]} _] {:series (catalog/all-series catalog)})}
+    :handler (fn [sys _] (let [{:keys [series enabled]} (refresh/status sys)]
+                           {:series series :scheduled_refresh enabled}))}
 
    {:name "ingest"
     :title "Ingest market data"
     :description (str "Fetch bars from an external feed into the local store (incremental: only "
                       "missing ranges are fetched). Sources: yahoo (1d 1wk 1h), binance "
-                      "(1m 5m 15m 1h 4h 1d 1wk).")
-    :inputSchema (input-schema schemas/IngestRequest)
+                      "(1m 5m 15m 1h 4h 1d 1wk). Runs on the background ingest worker; returns the runs, "
+                      "queued/running if not done within wait_seconds.")
+    :inputSchema (input-schema (mu/merge schemas/IngestRequest
+                                         [:map [:wait_seconds {:optional true :description "default 120"}
+                                                [:int {:min 0 :max 600}]]]))
     :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
-    :handler (fn [sys {:keys [symbols force] :as args}]
-               {:runs (mapv #(etl/ingest! sys (-> (select-keys args [:source :interval :start :end])
-                                                  (update :interval (fnil identity "1d"))
-                                                  (assoc :symbol % :force? (boolean force))))
-                            symbols)})}
+    :handler (fn [sys {:keys [wait_seconds] :as args}]
+               {:runs (ingest/submit! sys args {:wait-ms (* 1000 (or wait_seconds 120))})})}
+
+   {:name "refresh_data"
+    :title "Refresh stored data"
+    :description (str "Bring stored series up to date. Without `all`, only series that are stale and not "
+                      "recently attempted (the server also does this every minute when the scheduled "
+                      "refresh is on). Returns the queued runs; check list_series for coverage.")
+    :inputSchema (input-schema [:map
+                                [:all {:optional true :description "every stored series, not just due ones"}
+                                 :boolean]
+                                [:wait_seconds {:optional true :description "default 120"} [:int {:min 0 :max 600}]]])
+    :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
+    :handler (fn [sys {:keys [all wait_seconds]}]
+               {:runs (refresh/refresh! sys {:all? all :wait-ms (* 1000 (or wait_seconds 120))})})}
 
    {:name "list_dead_letters"
     :title "List dead letters"

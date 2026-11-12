@@ -24,6 +24,18 @@
     "The per-feed serializer: one raw record -> canonical bar (see bars ns). Throw on
     malformed input; the record is dead-lettered and can be replayed after a fix."))
 
+(defprotocol MarketHours
+  "Optional: when the feed's instruments trade, for refresh scheduling (see market.clj)."
+  (market [src symbol payload]
+    "{:tz :open :close} for a session market (Mon–Fri, exchange-local times) or
+    {:tz \"UTC\" :always_open true}. `payload` is a fetched payload when one is at
+    hand (read the exchange's hours from it); nil means guess from the symbol.
+    Sources that don't implement it report nil (unknown)."))
+
+(extend-protocol MarketHours
+  Object
+  (market [_ _ _] nil))
+
 (defn time-windows
   "Chop [start, end) into consecutive windows of at most `step`."
   [{:keys [^Instant start ^Instant end] :as req} ^Duration step]

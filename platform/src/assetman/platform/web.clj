@@ -14,7 +14,10 @@
             [assetman.platform.bars :as bars]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
+            [assetman.platform.ingest :as ingest]
+            [assetman.platform.jobs :as jobs]
             [assetman.platform.lockbox :as lockbox]
+            [assetman.platform.refresh :as refresh]
             [assetman.platform.source :as source]
             [assetman.platform.sweeps :as sweeps]
             [assetman.platform.universes :as universes]
@@ -66,6 +69,8 @@
 
 (defn- signed-class [x] (cond (not (number? x)) nil (neg? x) "neg" (pos? x) "pos"))
 
+(defn- truncate [s n] (some-> s (subs 0 (min n (count s)))))
+
 (defn- date-part [s] (some-> s (subs 0 (min 10 (count s)))))
 
 (defn- fmt-ts
@@ -76,7 +81,8 @@
           [d t] (str/split s #"T")]
       (if (or (nil? t) (str/starts-with? t "00:00:00")) d (str d " " (subs t 0 (min 5 (count t))))))))
 
-(def ^:private status-icon {"done" "✓" "failed" "✕" "running" "◔" "queued" "…" "skipped" "–"})
+(def ^:private status-icon {"done" "✓" "ok" "✓" "partial" "!" "failed" "✕" "running" "◔" "queued" "…"
+                            "skipped" "–" "interrupted" "✕"})
 
 (defn- status-badge [status]
   [:span.badge {:class status} [:span {:aria-hidden "true"} (status-icon status "?")] " " status])
@@ -400,7 +406,7 @@
                (keep #(backtests/get-run sys %) ids)
                (backtests/list-runs sys {:strategy (q "strategy") :symbol (q "symbol")
                                          :status (q "status") :limit 200}))
-        refresh? (some #(#{"queued" "running"} (:status %)) runs)]
+        refresh? (some (comp jobs/pending? :status) runs)]
     (layout {:title "Runs" :active :runs :refresh (when refresh? 3)}
             [:h1 "Runs"]
             [:form.filters {:method "get" :action "/runs"}
@@ -669,7 +675,7 @@
     (let [{:keys [strategy symbols source interval params rebalance universe]} spec
           common (common-param-names (backtests/strategies sys))
           heading (or (some->> universe (str "Universe ")) (str/join ", " symbols))
-          pending? (#{"queued" "running"} status)]
+          pending? (jobs/pending? status)]
       (layout {:title (str strategy " · " heading) :active :runs
                :refresh (when pending? 2)}
               [:div.title-row
@@ -923,7 +929,7 @@
                      [:td.num (fmt-pct (:max_drawdown_pct metrics))]
                      [:td.num (fmt-num (:trades metrics))]
                      [:td (when run [:a {:href (str "/runs/" run)} [:code (subs run 0 8)]])
-                      (when error [:span.small.muted (str " " (subs error 0 (min 80 (count error))))])]])]]]]))
+                      (when error [:span.small.muted (str " " (truncate error 80))])]])]]]]))
     (html-response 404 (layout {:title "Not found" :active :sweeps}
                                [:h1 "Sweep not found"]
                                [:p "No sweep with id " [:code id] ". " [:a {:href "/sweeps"} "All sweeps"]]))))
@@ -1127,25 +1133,50 @@
                        :data-confirm "Remove the lockbox? All data becomes research data."}
          [:button.secondary {:type "submit"} "Remove lockbox"]])]]))
 
-(defn- data-page [sys {:keys [values results error]}]
+(defn- jobs-section [runs]
+  [:section#jobs
+   [:h2 "Ingest jobs " [:a.small {:href "/api/ingest/runs?limit=100"} "all (JSON)"]]
+   (if (empty? runs)
+     [:p.empty "None yet."]
+     [:div.table-wrap
+      [:table
+       [:thead [:tr [:th "Status"] [:th "Series"] [:th "Trigger"] [:th.num "Fetched"] [:th.num "Loaded"]
+                [:th.num "Dead-lettered"] [:th "Started"] [:th "Finished"] [:th "Error"]]]
+       [:tbody (for [{:keys [source symbol interval status trigger fetched loaded dead_lettered started_at
+                             finished_at error]} runs]
+                 [:tr [:td (status-badge status)] [:td (str source "/" interval "/" symbol)]
+                  [:td.muted (or trigger "–")]
+                  [:td.num (fmt-num fetched)] [:td.num (fmt-num loaded)] [:td.num (fmt-num dead_lettered)]
+                  [:td.muted.small (fmt-ts started_at)] [:td.muted.small (fmt-ts finished_at)]
+                  [:td.small (truncate error 120)]])]]])])
+
+(defn- series-key-params [{:keys [source symbol interval]}]
+  (list [:input {:type "hidden" :name "source" :value source}]
+        [:input {:type "hidden" :name "symbol" :value symbol}]
+        [:input {:type "hidden" :name "interval" :value interval}]))
+
+(defn- refresh-cell [{:keys [paused in_progress stale due last_attempt last_status failures next_at]}]
+  (cond paused [:span.muted "paused"]
+        in_progress [:span "updating…"]
+        (not stale) [:span.muted "up to date · next " (fmt-ts next_at) " UTC"]
+        :else [:span (if due "due" (str "next " (fmt-ts next_at)))
+               (when (pos? failures)
+                 [:span.small.neg (str " · " failures " failed attempt" (when (> failures 1) "s"))])
+               (when (and last_attempt (zero? failures))
+                 [:span.small.muted (str " · tried " (fmt-ts last_attempt) " (" last_status ")")])]))
+
+(defn- data-page [sys {:keys [values error]}]
   (let [{:keys [catalog]} sys
-        series (catalog/all-series catalog)
+        {:keys [enabled] series :series} (refresh/status sys)
+        active (ingest/list-runs sys {:active? true :limit 500})
+        ;; everything still in flight, plus the latest few finished
+        runs (concat active (take 6 (remove (comp jobs/pending? :status) (ingest/list-runs sys {:limit 20}))))
+        active? (some (comp jobs/pending? :status) active)
         letters (catalog/dead-letters catalog {:limit 50})
         universe-list (universes/list-universes sys)]
-    (layout {:title "Data" :active :data}
+    (layout {:title "Data" :active :data :refresh (when active? 3)}
             [:h1 "Market data"]
             (error-box error)
-            (when (seq results)
-              [:div.card
-               [:h2 "Ingest results"]
-               [:table
-                [:thead [:tr [:th "Series"] [:th "Status"] [:th.num "Fetched"] [:th.num "Loaded"]
-                         [:th.num "Dead-lettered"] [:th "Error"]]]
-                [:tbody (for [{:keys [source symbol interval status fetched loaded dead-lettered error]} results]
-                          [:tr [:td (str source "/" interval "/" symbol)]
-                           [:td (status-badge (if (= "failed" status) "failed" "done"))]
-                           [:td.num (fmt-num fetched)] [:td.num (fmt-num loaded)]
-                           [:td.num (fmt-num dead-lettered)] [:td.small error]])]]])
             [:form.card {:method "post" :action "/data/ingest"}
              [:h2 "Ingest"]
              [:div.row
@@ -1160,7 +1191,9 @@
                [:input {:type "date" :name "start" :id "i-start" :value (get values "start")}]
                [:span.hint "Blank = source default"]]]
              [:div.actions [:button {:type "submit"} "Ingest"]
-              [:span.hint "Incremental: only missing bars are fetched. Large intraday backfills take a while."]]]
+              [:span.hint "Runs in the background (one at a time); this page updates as it goes. Incremental: "
+               "only missing bars are fetched. Large intraday backfills take a while."]]]
+            (jobs-section runs)
             (lockbox-section sys values)
             [:section#universes
              [:h2 "Universes " [:span.muted (str "(" (count universe-list) ")")]]
@@ -1190,17 +1223,36 @@
                [:span.hint "Dates are when the ticker joined and left (exclusive); blank to = still a member. "
                 "Saving an existing name replaces it."]]
               [:div.actions [:button {:type "submit"} "Save universe"]]]]
-            [:section
-             [:h2 "Stored series " [:span.muted (str "(" (count series) ")")]]
+            [:section#series
+             [:div.title-row
+              [:h2 "Stored series " [:span.muted (str "(" (count series) ")")]]
+              [:div.actions.inline-actions
+               [:form.inline {:method "post" :action "/data/refresh"}
+                [:button.secondary {:type "submit"} "Refresh stale now"]]
+               [:form.inline {:method "post" :action "/data/refresh/enabled"}
+                [:input {:type "hidden" :name "enabled" :value (if enabled "false" "true")}]
+                [:button.secondary {:type "submit"} (if enabled "Turn scheduled refresh off" "Turn scheduled refresh on")]]]]
+             [:p.hint (if enabled
+                        (str "Scheduled refresh is on: while the server runs, each series is fetched once a new bar "
+                             "has closed by its market's hours (e.g. US daily bars at 16:30 New York, Tokyo's at "
+                             "16:00 JST, crypto just after each UTC boundary), backing off after failures. "
+                             "Times are shown in UTC.")
+                        "Scheduled refresh is off: series only update when you ingest or refresh them.")]
              (if (empty? series)
                [:p.empty "Nothing stored yet."]
                [:div.table-wrap
                 [:table
-                 [:thead [:tr [:th "Source"] [:th "Ticker"] [:th "Interval"] [:th "First bar"]
-                          [:th "Last bar"] [:th.num "Bars"] [:th "Updated"] [:th ""]]]
-                 [:tbody (for [{:keys [source symbol interval first_ts last_ts rows updated_at]} series]
-                           [:tr [:td source] [:td symbol] [:td interval] [:td (fmt-ts first_ts)]
-                            [:td (fmt-ts last_ts)] [:td.num (fmt-num rows)] [:td.muted.small (fmt-ts updated_at)]
+                 [:thead [:tr [:th "Source"] [:th "Ticker"] [:th "Interval"] [:th "Market hours"] [:th "Last bar"]
+                          [:th.num "Bars"] [:th "Refresh"] [:th ""] [:th ""]]]
+                 [:tbody (for [{:keys [source symbol interval last_ts rows paused market_label] :as sr} series]
+                           [:tr [:td source] [:td symbol] [:td interval] [:td.small.muted market_label]
+                            [:td (fmt-ts last_ts)]
+                            [:td.num (fmt-num rows)]
+                            [:td.small (refresh-cell sr)]
+                            [:td [:form.inline {:method "post" :action "/data/refresh/paused"}
+                                  (series-key-params sr)
+                                  [:input {:type "hidden" :name "paused" :value (if paused "false" "true")}]
+                                  [:button.link {:type "submit"} (if paused "Resume" "Pause")]]]
                             [:td [:a {:href (str "/?" (query-string {:symbols symbol :source source
                                                                      :interval interval}))}
                                   "Backtest"]]])]]])]
@@ -1218,18 +1270,17 @@
                   [:tbody (for [{:keys [id source symbol interval stage attempts created_at error]} letters]
                             [:tr [:td.num id] [:td (str source "/" interval "/" symbol)] [:td stage]
                              [:td.num attempts] [:td.small (fmt-ts created_at)]
-                             [:td.small (some-> error (subs 0 (min 160 (count error))))]])]]]))])))
+                             [:td.small (truncate error 160)]])]]]))])))
 
 (defn- ingest-form [sys {:keys [form-params]}]
   (try
     (let [symbols (->> (str/split (str (get form-params "symbols")) #"[,\s]+") (remove str/blank?) distinct)
           start (not-empty (get form-params "start"))]
       (when (empty? symbols) (throw (ex-info "enter at least one ticker" {:type :bad-request})))
-      (html-response 200 (data-page sys {:values form-params
-                                         :results (mapv #(etl/ingest! sys {:source (get form-params "source")
-                                                                           :interval (get form-params "interval")
-                                                                           :symbol % :start start})
-                                                        symbols)})))
+      (ingest/submit! sys {:source (get form-params "source") :interval (get form-params "interval")
+                           :symbols symbols :start start}
+                      {:wait-ms 1500})
+      (redirect "/data#jobs"))
     (catch clojure.lang.ExceptionInfo e
       (if (= :bad-request (:type (ex-data e)))
         (html-response 400 (data-page sys {:values form-params :error (ex-message e)}))
@@ -1284,6 +1335,18 @@
                                    (throw e)))))}]
    ["/data/lockbox/clear" {:no-doc true :post (fn [_] (lockbox/clear! sys) (redirect "/data#lockbox"))}]
    ["/data/ingest" {:no-doc true :post (partial ingest-form sys)}]
+   ["/data/refresh" {:no-doc true :post (fn [_] (refresh/refresh! sys {:all? false}) (redirect "/data#jobs"))}]
+   ["/data/refresh/enabled" {:no-doc true
+                             :post (fn [{:keys [form-params]}]
+                                     (refresh/set-enabled! sys (= "true" (get form-params "enabled")))
+                                     (redirect "/data#series"))}]
+   ["/data/refresh/paused" {:no-doc true
+                            :post (fn [{:keys [form-params]}]
+                                    (refresh/set-paused! sys {:source (get form-params "source")
+                                                              :symbol (get form-params "symbol")
+                                                              :interval (get form-params "interval")}
+                                                         (= "true" (get form-params "paused")))
+                                    (redirect "/data#series"))}]
    ["/data/universes" {:no-doc true
                        :post (fn [{:keys [form-params]}]
                                (try

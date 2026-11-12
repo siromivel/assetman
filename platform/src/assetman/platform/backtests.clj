@@ -14,7 +14,8 @@
   (:require [assetman.platform.bars :as bars]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.engine :as engine]
-            [assetman.platform.etl :as etl]
+            [assetman.platform.ingest :as ingest]
+            [assetman.platform.jobs :as jobs]
             [assetman.platform.selection :as selection]
             [assetman.platform.store :as store]
             [assetman.platform.universes :as universes]
@@ -27,8 +28,7 @@
            (java.nio.file Files StandardCopyOption)
            (java.security MessageDigest)
            (java.time.format DateTimeFormatter)
-           (java.util.concurrent ConcurrentHashMap ExecutorService Executors Future ThreadFactory TimeUnit
-                                 TimeoutException)
+           (java.util.concurrent ConcurrentHashMap ExecutorService)
            (java.util.zip GZIPInputStream GZIPOutputStream)))
 
 (defn- bad-request [msg data] (ex-info msg (assoc data :type :bad-request)))
@@ -201,7 +201,7 @@
                              :when (not (catalog/series catalog series))]
                          series))]
     (doseq [{:keys [source symbol interval] :as series} todo]
-      (let [r (etl/ingest! sys series)]
+      (let [r (ingest/ingest-now! sys (assoc series :trigger "backtest"))]
         (when (and (= "failed" (:status r)) (not= "exclude" missing_data))
           (throw (bad-request (str "could not ingest " source "/" interval "/" symbol
                                    "; see dead letters (or set missing_data=exclude)")
@@ -320,10 +320,7 @@
 
 ;; ── execution ───────────────────────────────────────────────────────────────
 
-(defn executor ^ExecutorService []
-  (Executors/newSingleThreadExecutor
-   (reify ThreadFactory
-     (newThread [_ r] (doto (Thread. ^Runnable r "backtest-worker") (.setDaemon true))))))
+(defn executor ^ExecutorService [] (jobs/executor "backtest-worker"))
 
 (defonce ^:private jobs (ConcurrentHashMap.))
 
@@ -429,11 +426,7 @@
 (defn await-all
   "Wait for launched jobs to finish, at most `wait-ms` in total."
   [launched wait-ms]
-  (when wait-ms
-    (let [deadline (+ (System/currentTimeMillis) (long wait-ms))]
-      (doseq [{fut :future} launched :when fut]
-        (try (.get ^Future fut (max 0 (- deadline (System/currentTimeMillis))) TimeUnit/MILLISECONDS)
-             (catch TimeoutException _ nil))))))
+  (jobs/await-all launched wait-ms))
 
 (defn submit!
   "Request a backtest. Returns the registry row plus :cached? (true when an

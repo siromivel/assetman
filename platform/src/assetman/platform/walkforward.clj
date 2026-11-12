@@ -18,6 +18,7 @@
   was chosen on their data); the walk-forwards themselves do, against each other."
   (:require [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
+            [assetman.platform.jobs :as jobs]
             [assetman.platform.selection :as selection]
             [assetman.platform.sweeps :as sweeps]
             [clojure.string :as str]
@@ -153,8 +154,6 @@
       (let [best (apply max-key #(double (get-in % [:metrics k])) ranked)]
         {:params (:params best) :run (:run best) :metrics (:metrics best)}))))
 
-(defn- pending? [status] (contains? #{"queued" "running"} status))
-
 (defn- await-sweep [sys id]
   (loop []
     (let [sw (sweeps/get-sweep sys id)]
@@ -163,7 +162,7 @@
 (defn- await-run [{:keys [catalog]} id]
   (loop []
     (let [r (catalog/backtest catalog id)]
-      (if (pending? (:status r)) (do (Thread/sleep 300) (recur)) r))))
+      (if (jobs/pending? (:status r)) (do (Thread/sleep 300) (recur)) r))))
 
 (defn- test-request [{:keys [spec]} {:keys [test]} chosen]
   (-> (cond-> (dissoc spec :membership :end) (:universe spec) (dissoc :symbols))

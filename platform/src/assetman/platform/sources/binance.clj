@@ -11,6 +11,8 @@
 (def ^:private page-size 1000)
 
 (defrecord Binance []
+  source/MarketHours
+  (market [_ _ _] {:tz "UTC" :always_open true})
   source/Source
   (source-id [_] "binance")
   (supported-intervals [_] (set (keys api-interval)))

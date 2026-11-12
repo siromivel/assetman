@@ -1,8 +1,9 @@
 (ns assetman.platform.system
-  "Wiring: data dir, catalog, registered sources, engine, backtest worker."
+  "Wiring: data dir, catalog, registered sources, engine, backtest and ingest workers."
   (:require [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.engine :as engine]
+            [assetman.platform.ingest :as ingest]
             [assetman.platform.sources.binance :as binance]
             [assetman.platform.sources.yahoo :as yahoo]
             [clojure.java.io :as io]))
@@ -24,4 +25,5 @@
       :catalog (catalog/open! (io/file dir "catalog.sqlite"))
       :sources sources
       :engine engine
-      :executor (backtests/executor)})))
+      :executor (backtests/executor)
+      :ingest-executor (ingest/executor)})))

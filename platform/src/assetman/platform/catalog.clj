@@ -1,7 +1,8 @@
 (ns assetman.platform.catalog
   "SQLite catalog: ingest runs, series coverage and the dead-letter queue.
   SQLite (WAL) so the API server and CLI processes can use it concurrently."
-  (:require [clojure.string :as str]
+  (:require [assetman.platform.jobs :as jobs]
+            [clojure.string :as str]
             [jsonista.core :as json]
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs])
@@ -15,7 +16,7 @@
    "CREATE TABLE IF NOT EXISTS ingest_runs (
       id INTEGER PRIMARY KEY, source TEXT NOT NULL, symbol TEXT NOT NULL, interval TEXT NOT NULL,
       req_start TEXT, req_end TEXT, started_at TEXT NOT NULL, finished_at TEXT,
-      status TEXT NOT NULL,            -- running | ok | partial | failed
+      status TEXT NOT NULL,            -- queued | running | ok | partial | failed
       fetched INTEGER DEFAULT 0, loaded INTEGER DEFAULT 0, dead_lettered INTEGER DEFAULT 0,
       error TEXT)"
    "CREATE TABLE IF NOT EXISTS series (
@@ -73,35 +74,93 @@
 
 (defn- now [] (str (Instant/now)))
 
+(def ^:private migrations
+  "Columns added after a table was first shipped: [table column ddl]."
+  [["ingest_runs" "worker" "ALTER TABLE ingest_runs ADD COLUMN worker TEXT"]
+   ["ingest_runs" "trigger" "ALTER TABLE ingest_runs ADD COLUMN trigger TEXT"]
+   ;; JSON trading hours reported by the feed (see market.clj), for refresh scheduling
+   ["series" "market" "ALTER TABLE series ADD COLUMN market TEXT"]
+   ;; refresh state, written when an ingest finishes (see record-attempt!)
+   ["series" "last_attempt_at" "ALTER TABLE series ADD COLUMN last_attempt_at TEXT"]
+   ["series" "last_status" "ALTER TABLE series ADD COLUMN last_status TEXT"]
+   ["series" "failures" "ALTER TABLE series ADD COLUMN failures INTEGER NOT NULL DEFAULT 0"]
+   ["series" "refreshed_at" "ALTER TABLE series ADD COLUMN refreshed_at TEXT"]])
+
+(defn- migrate! [ds]
+  (doseq [[table ms] (group-by first migrations)
+          :let [cols (set (map :name (jdbc/execute! ds [(str "PRAGMA table_info(" table ")")] opts)))]
+          [_ column ddl] ms
+          :when (not (cols column))]
+    (jdbc/execute! ds [ddl])))
+
 (defn open! [path]
   (let [ds (jdbc/get-datasource {:dbtype "sqlite" :dbname (str path) :busy_timeout 5000
                                     ;; take the write lock at BEGIN: a read-then-write transaction
                                     ;; can't be upgraded once another connection has written (WAL)
                                     :transaction_mode "IMMEDIATE"})]
     (doseq [stmt ddl] (jdbc/execute! ds [stmt]))
+    (migrate! ds)
+    (jdbc/execute! ds ["CREATE INDEX IF NOT EXISTS ingest_runs_active ON ingest_runs (id)
+                        WHERE status IN ('queued', 'running')"])
     ds))
 
-(defn start-run! [ds {:keys [source symbol interval start end]}]
-  (:id (jdbc/execute-one! ds ["INSERT INTO ingest_runs (source, symbol, interval, req_start, req_end, started_at, status)
-                               VALUES (?,?,?,?,?,?, 'running') RETURNING id"
-                              source symbol interval (some-> start str) (some-> end str) (now)] opts)))
+(defn start-run!
+  "Insert an ingest run (status running unless given, e.g. queued). Returns its id."
+  ([ds req] (start-run! ds req {}))
+  ([ds {:keys [source symbol interval start end]} {:keys [status worker trigger] :or {status "running"}}]
+   (:id (jdbc/execute-one! ds ["INSERT INTO ingest_runs (source, symbol, interval, req_start, req_end, started_at,
+                                  status, worker, trigger)
+                                VALUES (?,?,?,?,?,?,?,?,?) RETURNING id"
+                               source symbol interval (some-> start str) (some-> end str) (now)
+                               status worker trigger] opts))))
+
+(defn run-started! [ds run-id]
+  (jdbc/execute! ds ["UPDATE ingest_runs SET status='running', started_at=? WHERE id=?" (now) run-id]))
+
+(defn ingest-run [ds id]
+  (jdbc/execute-one! ds ["SELECT * FROM ingest_runs WHERE id=?" id] opts))
 
 (defn finish-run! [ds run-id {:keys [status fetched loaded dead-lettered error]}]
   (jdbc/execute! ds ["UPDATE ingest_runs SET finished_at=?, status=?, fetched=?, loaded=?, dead_lettered=?, error=?
                       WHERE id=?" (now) status fetched loaded dead-lettered error run-id]))
 
-(defn runs [ds {:keys [limit] :or {limit 20}}]
-  (jdbc/execute! ds ["SELECT * FROM ingest_runs ORDER BY id DESC LIMIT ?" limit] opts))
+(defn runs
+  "Ingest runs, newest first. :active? limits to queued/running ones."
+  [ds {:keys [limit active?] :or {limit 20}}]
+  (jdbc/execute! ds [(str "SELECT * FROM ingest_runs"
+                          (when active? " WHERE status IN ('queued','running')")
+                          " ORDER BY id DESC LIMIT ?") limit] opts))
+
+(defn- decode-series [row]
+  (some-> row (update :market #(some-> % (json/read-value json/keyword-keys-object-mapper)))))
 
 (defn series [ds {:keys [source symbol interval]}]
-  (jdbc/execute-one! ds ["SELECT * FROM series WHERE source=? AND symbol=? AND interval=?"
-                         source symbol interval] opts))
+  (decode-series (jdbc/execute-one! ds ["SELECT * FROM series WHERE source=? AND symbol=? AND interval=?"
+                                        source symbol interval] opts)))
 
 (defn all-series [ds]
-  (jdbc/execute! ds ["SELECT * FROM series ORDER BY source, symbol, interval"] opts))
+  (mapv decode-series (jdbc/execute! ds ["SELECT * FROM series ORDER BY source, symbol, interval"] opts)))
+
+(defn record-attempt!
+  "Note an ingest attempt on the series row: its status, the consecutive-failure
+  count, and (when it fetched through the present and didn't fail) `refreshed_at`,
+  the moment the series was last known current. No-op for a series never stored."
+  [ds {:keys [source symbol interval]} {:keys [started-at status current?]}]
+  (let [ok? (not= "failed" status)
+        ts (str started-at)]
+    (jdbc/execute! ds ["UPDATE series SET last_attempt_at=?, last_status=?,
+                          failures = CASE WHEN ? THEN 0 ELSE failures + 1 END,
+                          refreshed_at = CASE WHEN ? THEN ? ELSE refreshed_at END
+                        WHERE source=? AND symbol=? AND interval=?"
+                       ts status ok? (and ok? (boolean current?)) ts source symbol interval])))
+
+(defn set-series-market! [ds {:keys [source symbol interval]} market]
+  (jdbc/execute! ds ["UPDATE series SET market=? WHERE source=? AND symbol=? AND interval=?"
+                     (json/write-value-as-string market) source symbol interval]))
 
 (defn upsert-series! [ds {:keys [source symbol interval]} {:keys [first_ts last_ts rows]}]
-  (jdbc/execute! ds ["INSERT INTO series VALUES (?,?,?,?,?,?,?)
+  (jdbc/execute! ds ["INSERT INTO series (source, symbol, interval, first_ts, last_ts, rows, updated_at)
+                      VALUES (?,?,?,?,?,?,?)
                       ON CONFLICT (source, symbol, interval) DO UPDATE SET
                         first_ts=excluded.first_ts, last_ts=excluded.last_ts,
                         rows=excluded.rows, updated_at=excluded.updated_at"
@@ -328,7 +387,7 @@
   "A queued/running run whose worker process on this host no longer exists (crashed
   CLI, restarted server). Runs owned by other hosts are left alone."
   [{:keys [status worker]}]
-  (and (#{"queued" "running"} status)
+  (and (jobs/pending? status)
        (let [[pid host] (some-> worker (str/split #"@" 2))]
          (and (= host (second (str/split this-worker #"@" 2)))
               (not= worker this-worker)

@@ -41,7 +41,10 @@
    :error (str (.getSimpleName (class e)) ": " (ex-message e))
    :payload (merge {:request (req->json req)} extra)})
 
-(defn- series-key [req] (select-keys req [:source :symbol :interval]))
+(defn series-key
+  "{:source :symbol :interval} of a request or series row."
+  [req]
+  (select-keys req [:source :symbol :interval]))
 
 (defn get-source [{:keys [sources]} id interval]
   (let [src (or (get sources id)
@@ -72,6 +75,12 @@
               {:fetched (count recs) :bars [] :dead []}
               recs))))
 
+(defn- market-of
+  "The feed's trading hours for this instrument, read from a payload (nil if the
+  source doesn't report them or the payload has none)."
+  [src {:keys [symbol]} payload]
+  (try (source/market src symbol payload) (catch Exception _ nil)))
+
 (defn process-window
   "Fetch + transform one window. Never throws; failures come back in :dead."
   [src req opts]
@@ -79,7 +88,7 @@
                      (catch Exception e {:dead [(letter :fetch req e {})]}))]
     (if (:dead fetched)
       {:fetched 0 :bars [] :dead (:dead fetched) :fetch-failed? true}
-      (transform src req (:payload fetched)))))
+      (assoc (transform src req (:payload fetched)) :market (market-of src req (:payload fetched))))))
 
 ;; ── planning ────────────────────────────────────────────────────────────────
 
@@ -110,14 +119,19 @@
 
 (defn ingest!
   "Ingest one series. req: {:source :symbol :interval :start? :end? :force?}
-  (:start/:end accept Instants or ISO strings). Returns the run summary."
+  (:start/:end accept Instants or ISO strings). Returns the run summary.
+  opts: retry settings (:attempts :base-ms), :run-id to continue a queued run
+  (see assetman.platform.ingest), :trigger to label a new one."
   ([sys req] (ingest! sys req {}))
-  ([{:keys [data-dir catalog] :as sys} req retry-opts]
-   (let [req (-> req (update :start bars/parse-instant) (update :end bars/parse-instant))
+  ([{:keys [data-dir catalog] :as sys} req {:keys [run-id trigger] :as retry-opts}]
+   (let [started-at (Instant/now)
+         req (-> req (update :start bars/parse-instant) (update :end bars/parse-instant))
          src (get-source sys (:source req) (:interval req))
          series (series-key req)
          reqs (plan src (catalog/series catalog series) req)
-         run-id (catalog/start-run! catalog req)
+         run-id (if run-id
+                  (do (catalog/run-started! catalog run-id) run-id)
+                  (catalog/start-run! catalog req {:trigger trigger}))
          windows (mapcat #(source/windows src %) reqs)
          flush! (fn [acc] (update acc :loaded + (store/write-bars! data-dir series (:pending acc))))
          acc (reduce (fn [acc w]
@@ -127,7 +141,9 @@
                                      (update :fetch-failures + (if (:fetch-failed? r) 1 0))
                                      (update :fetched + (:fetched r))
                                      (update :pending into (:bars r))
-                                     (update :dead into (:dead r)))]
+                                     (update :dead into (:dead r))
+                                     ;; the latest payload's hours win (sessions do change)
+                                     (cond-> (:market r) (assoc :market (:market r))))]
                          (if (>= (count (:pending acc)) flush-threshold)
                            (assoc (flush! acc) :pending [])
                            acc)))
@@ -145,6 +161,11 @@
                   :fetched (:fetched acc) :loaded (:loaded acc) :dead-lettered (count (:dead acc))}]
      (catalog/add-dead-letters! catalog run-id series (:dead acc))
      (refresh-series! sys series)
+     (when (:market acc) (catalog/set-series-market! catalog series (:market acc)))
+     (catalog/record-attempt! catalog series
+                              {:started-at started-at :status status
+                               ;; fetched up to now (not a backfill that stops earlier)
+                               :current? (or (nil? (:end req)) (not (.isBefore ^Instant (:end req) started-at)))})
      (catalog/finish-run! catalog run-id (assoc summary :error (some-> (:load-error acc) ex-message)))
      (merge series summary))))
 
