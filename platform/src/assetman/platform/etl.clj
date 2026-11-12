@@ -45,11 +45,13 @@
 
 (defn get-source [{:keys [sources]} id interval]
   (let [src (or (get sources id)
-                (throw (ex-info (str "unknown source " (pr-str id) "; have " (keys sources)) {:source id})))]
+                (throw (ex-info (str "unknown source " (pr-str id) "; have " (keys sources))
+                             {:type :bad-request :source id})))]
     (bars/duration interval)
     (when-not ((source/supported-intervals src) interval)
       (throw (ex-info (str id " does not support interval " interval
-                           "; supported: " (sort (source/supported-intervals src))) {})))
+                           "; supported: " (sort (source/supported-intervals src)))
+                      {:type :bad-request})))
     src))
 
 ;; ── transform ───────────────────────────────────────────────────────────────

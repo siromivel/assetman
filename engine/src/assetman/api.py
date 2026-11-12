@@ -7,7 +7,7 @@ leak out.
 
   describe_strategies() -> [{name, doc, params: [{name, type, default}]}]
   code_version()        -> str   hash of engine source + key library versions
-  run_backtest(spec)    -> {spec, metrics, stats, equity, trades}
+  run_backtest(spec)    -> {spec, metrics, stats, equity{index, values, benchmark}, trades}
 """
 
 from __future__ import annotations
@@ -145,6 +145,7 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
     pf = STRATEGIES[name](close, freq=FREQ[interval], **params)
     stats = pf.stats()
     equity = pf.value()
+    benchmark = pf.benchmark_value()
     return _to_jsonable(
         {
             "spec": spec | {"params": params},
@@ -153,6 +154,7 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
             "equity": {
                 "index": [ts.isoformat() for ts in equity.index],
                 "values": equity.tolist(),
+                "benchmark": benchmark.tolist(),
             },
             "trades": _trades(pf),
         }

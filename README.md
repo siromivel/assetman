@@ -10,14 +10,14 @@ Hybrid monorepo:
 | Part        | Language                     | Owns                                                        |
 | ----------- | ---------------------------- | ----------------------------------------------------------- |
 | `engine/`   | Python 3.12 + [vectorbt]     | strategies, simulation, backtest stats                      |
-| `platform/` | Clojure (JVM 21)             | ETL/storage, run registry, API, MCP, web UI, CLI (growing)  |
+| `platform/` | Clojure (JVM 21)             | ETL/storage, run registry, API, MCP, web UI, CLI            |
 
 The platform talks to the engine only through **one small contract**:
 
 ```
 describe_strategies() -> [{name, doc, params: [{name, type, default}]}]
 code_version()        -> str
-run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values}, trades}
+run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values, benchmark}, trades}
 spec = {strategy, symbols, source?, interval?, start?, end?, params?, offline?, data_dir?}
 ```
 
@@ -58,8 +58,8 @@ Source (per feed)                 etl.clj                              data/
 
 ## Backtest registry
 
-Every backtest request goes through `assetman.platform.backtests`. The CLI, the HTTP API
-and (later) MCP all share it.
+Every backtest request goes through `assetman.platform.backtests`. The CLI, the web UI,
+the HTTP API and the MCP server all share it.
 
 - **Identity:** a run's id is the hash of three things:
   1. the normalized spec: strategy defaults filled in, params typed, dates canonical;
@@ -75,17 +75,31 @@ and (later) MCP all share it.
   holds Python's GIL, so more workers wouldn't help. Concurrent identical requests share
   one execution. Failed runs, and runs whose owning process died, run again on resubmit.
 
-## HTTP API
+## Web UI, HTTP API and MCP
 
-`mise run platform -- serve [--port 8080]`. Interactive docs are at `/api-docs` and the
-spec at `/openapi.json`.
+`mise run platform -- serve [--port 8080]` starts one server on 127.0.0.1 with:
+
+| Path        | What                                                                    |
+| ----------- | ----------------------------------------------------------------------- |
+| `/`         | web UI: pick a strategy, enter tickers and params, run                  |
+| `/runs`     | past runs (deduplicated), filterable; each links to its results         |
+| `/runs/:id` | results: metrics, equity vs buy & hold, stats, trades, "Edit & re-run"  |
+| `/data`     | stored series, ingest form, dead letters                                |
+| `/api/...`  | JSON API (below); interactive docs at `/api-docs`, spec at `/openapi.json` |
+| `/mcp`      | MCP over HTTP (Streamable HTTP, stateless, JSON responses)              |
+
+The UI is server-rendered (hiccup) and works without JavaScript. `resources/public/app.js`
+only adds the equity chart and form conveniences. There is no auth, so the server binds to
+localhost and refuses state-changing requests from other web origins (CSRF / DNS rebinding).
+
+### HTTP API
 
 | Method | Path                      | Purpose                                                |
 | ------ | ------------------------- | ------------------------------------------------------ |
 | GET    | `/api/strategies`         | strategies + params with defaults                      |
 | POST   | `/api/backtests`          | submit; 202 + link while running, `wait` (s) to block  |
 | GET    | `/api/backtests`          | past runs (deduplicated); filter strategy/symbol/status |
-| GET    | `/api/backtests/{id}`     | one run + result (`?result=false` for metadata only)   |
+| GET    | `/api/backtests/{id}`     | one run + result (`?result=false` for metadata only, `?points=N` to thin the equity curve) |
 | GET    | `/api/series`             | stored data coverage                                   |
 | POST   | `/api/ingest`             | ingest symbols                                         |
 | GET    | `/api/ingest/runs`        | ingest history                                         |
@@ -96,6 +110,19 @@ spec at `/openapi.json`.
 curl -s localhost:8080/api/backtests -H 'Content-Type: application/json' \
   -d '{"strategy":"ma_crossover","symbols":["SPY"],"start":"2018-01-01","params":{"fast":10},"wait":60}'
 ```
+
+### MCP
+
+Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and thinned equity),
+`list_backtests`, `list_series`, `ingest`, `list_dead_letters`, `retry_dead_letters`.
+Same services as the API, so runs started by an agent show up in the web UI and vice versa.
+
+- **stdio** (the client launches it): `mise run platform -- mcp`. For Claude Code:
+  ```sh
+  claude mcp add assetman -- mise -C /path/to/assetman run platform -- mcp
+  ```
+- **HTTP** (against a running `serve`): `http://127.0.0.1:8080/mcp`, e.g.
+  `claude mcp add --transport http assetman http://127.0.0.1:8080/mcp`.
 
 [vectorbt]: https://vectorbt.dev
 [libpython-clj]: https://github.com/clj-python/libpython-clj
@@ -119,7 +146,7 @@ mise run sync
 | `mise run test`        | pytest + Clojure tests (offline, synthetic data)     |
 | `mise run lint`        | ruff + clj-kondo                                     |
 | `mise run py:fmt`      | ruff auto-fix + format                               |
-| `mise run platform`    | Clojure CLI: serve, ingest, dlq, backtest(s), …      |
+| `mise run platform`    | Clojure CLI: serve, mcp, ingest, dlq, backtest(s), … |
 | `mise run py:backtest` | Python CLI, incl. multi-symbol, `--sweep` and `--plot` |
 | `mise run clj:repl`    | nREPL with CIDER middleware (`dev/user.clj`)         |
 | `mise run lab`         | JupyterLab in `notebooks/`                           |
@@ -131,7 +158,8 @@ mise run platform -- ingest yahoo SPY QQQ ^GSPC
 mise run platform -- ingest binance BTCUSDT ETHUSDT --interval 1h
 mise run platform -- series
 mise run platform -- dlq            # list; `dlq retry [ID...]` to replay
-mise run platform -- serve --port 8080
+mise run platform -- serve --port 8080   # web UI at http://127.0.0.1:8080/
+mise run platform -- mcp                 # MCP server on stdio
 mise run platform -- strategies
 mise run platform -- backtest ma_crossover SPY --start 2018-01-01 -p fast=10 -p slow=40
 mise run platform -- backtest ma_crossover BTCUSDT --source binance --interval 1h
@@ -150,7 +178,11 @@ engine/                 Python package `assetman`
 platform/               Clojure project (deps.edn)
   src/assetman/platform/engine.clj   Engine protocol + libpython-clj bridge
   src/assetman/platform/backtests.clj  run registry (dedup, worker, result blobs)
-  src/assetman/platform/api.clj      HTTP API (reitit + malli + OpenAPI)
+  src/assetman/platform/api.clj      HTTP server: JSON API (reitit + malli + OpenAPI), mounts UI + MCP
+  src/assetman/platform/web.clj      web UI (server-rendered hiccup)
+  src/assetman/platform/mcp.clj      MCP server (JSON-RPC; stdio + HTTP)
+  src/assetman/platform/schemas.clj  request schemas shared by API (OpenAPI) and MCP (JSON Schema)
+  resources/public/                  UI stylesheet + equity chart script
   src/assetman/platform/{source,bars,etl,store,catalog}.clj   data layer
   src/assetman/platform/sources/     yahoo, binance
   src/assetman/platform/cli.clj

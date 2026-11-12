@@ -1,0 +1,79 @@
+(ns assetman.platform.mcp-test
+  (:require [assetman.platform.api :as api]
+            [assetman.platform.mcp :as mcp]
+            [assetman.platform.test-util :refer [seeded-system]]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [jsonista.core :as json]
+            [ring.mock.request :as mock])
+  (:import (java.io BufferedReader StringReader StringWriter)))
+
+(defn- rpc [sys id method params]
+  (mcp/handle sys {:jsonrpc "2.0" :id id :method method :params params}))
+
+(defn- call-tool [sys tool args]
+  (:result (rpc sys 1 "tools/call" {:name tool :arguments args})))
+
+(deftest protocol
+  (let [sys (seeded-system)]
+    (testing "initialize negotiates the version"
+      (is (= "2025-06-18" (get-in (rpc sys 1 "initialize" {:protocolVersion "2025-06-18"}) [:result :protocolVersion])))
+      (is (= (first mcp/protocol-versions)
+             (get-in (rpc sys 1 "initialize" {:protocolVersion "1999-01-01"}) [:result :protocolVersion]))))
+    (is (nil? (mcp/handle sys {:jsonrpc "2.0" :method "notifications/initialized"})))
+    (is (= {} (:result (rpc sys 2 "ping" nil))))
+    (is (= -32601 (get-in (rpc sys 3 "nope" nil) [:error :code])))
+    (is (= -32602 (get-in (rpc sys 4 "tools/call" {:name "nope"}) [:error :code])))
+    (testing "tool input schemas are JSON Schema objects"
+      (let [tools (get-in (rpc sys 5 "tools/list" {}) [:result :tools])]
+        (is (every? #(= "object" (get-in % [:inputSchema :type])) tools))
+        (is (some #{"run_backtest"} (map :name tools)))
+        (is (= ["strategy"] (map name (get-in (some #(when (= "run_backtest" (:name %)) %) tools)
+                                    [:inputSchema :required]))))
+        (is (not-any? :handler tools))))))
+
+(deftest tools
+  (let [sys (seeded-system)
+        run (call-tool sys "run_backtest" {:strategy "ma_crossover" :symbol "SPY" :params {:fast 10}})
+        id (get-in run [:structuredContent :id])]
+    (is (false? (:isError run)))
+    (is (= "done" (get-in run [:structuredContent :status])))
+    (is (= 12.5 (get-in run [:structuredContent :result :metrics :total_return_pct])))
+    (is (nil? (get-in run [:structuredContent :result :equity])))
+    (is (= (get-in run [:structuredContent]) (json/read-value (get-in run [:content 0 :text])
+                                                              json/keyword-keys-object-mapper)))
+    (testing "get_backtest with extras"
+      (let [r (:structuredContent (call-tool sys "get_backtest" {:id id :equity_points 50 :trades 5}))]
+        (is (= [10000.0] (get-in r [:result :equity :values])))
+        (is (= [] (get-in r [:result :trades])))))
+    (is (= 1 (count (get-in (call-tool sys "list_backtests" {:symbol "SPY"}) [:structuredContent :runs]))))
+    (is (= "SPY" (get-in (call-tool sys "list_series" {}) [:structuredContent :series 0 :symbol])))
+    (testing "domain errors are tool errors, not protocol errors"
+      (let [r (call-tool sys "run_backtest" {:strategy "ma_crossover" :symbol "SPY" :params {:bogus 1}})]
+        (is (true? (:isError r)))
+        (is (str/includes? (get-in r [:content 0 :text]) "unknown params"))))))
+
+(deftest stdio-transport
+  (let [sys (seeded-system)
+        in (str (json/write-value-as-string {:jsonrpc "2.0" :id 1 :method "initialize"
+                                             :params {:protocolVersion "2025-11-25"}}) "\n"
+                (json/write-value-as-string {:jsonrpc "2.0" :method "notifications/initialized"}) "\n"
+                "{not json\n"
+                (json/write-value-as-string {:jsonrpc "2.0" :id 2 :method "tools/list"}) "\n")
+        out (StringWriter.)]
+    (mcp/serve-stdio! sys (BufferedReader. (StringReader. in)) out)
+    (let [msgs (map #(json/read-value % json/keyword-keys-object-mapper) (str/split-lines (str out)))]
+      (is (= 3 (count msgs)))
+      (is (= #{1 2 nil} (set (map :id msgs))))
+      (is (some #(= -32700 (get-in % [:error :code])) msgs)))))
+
+(deftest http-transport
+  (let [app (api/handler (seeded-system))
+        post (fn [msg] (app (mock/json-body (mock/request :post "/mcp") msg)))
+        r (post {:jsonrpc "2.0" :id 7 :method "tools/list"})]
+    (is (= 200 (:status r)))
+    (is (= 7 (:id (json/read-value (slurp (:body r)) json/keyword-keys-object-mapper))))
+    (is (= 202 (:status (post {:jsonrpc "2.0" :method "notifications/initialized"}))))
+    (is (= 405 (:status (app (mock/request :get "/mcp")))))
+    (is (= 403 (:status (app (-> (mock/json-body (mock/request :post "/mcp") {:jsonrpc "2.0" :id 1 :method "ping"})
+                                 (mock/header "origin" "https://evil.example"))))))))

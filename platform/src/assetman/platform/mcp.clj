@@ -1,0 +1,256 @@
+(ns assetman.platform.mcp
+  "Model Context Protocol server: exposes the backtest registry and the data layer
+  as MCP tools, so agents can list strategies, run and inspect backtests, and
+  manage market data.
+
+  Transports (both JSON-RPC 2.0, same `handle` function):
+    - stdio:  `platform mcp`  (one JSON message per line; stdout carries only protocol)
+    - HTTP:   POST /mcp on the `serve` process (Streamable HTTP, JSON responses, stateless)
+
+  Tool handlers are thin wrappers over the same service functions as the HTTP API."
+  (:require [assetman.platform.backtests :as backtests]
+            [assetman.platform.catalog :as catalog]
+            [assetman.platform.etl :as etl]
+            [assetman.platform.schemas :as schemas]
+            [clojure.string :as str]
+            [clojure.tools.logging :as log]
+            [jsonista.core :as json]
+            [malli.json-schema :as mjs]
+            [malli.util :as mu])
+  (:import (java.io BufferedReader Writer)))
+
+(def server-info {:name "assetman" :title "assetman backtesting platform" :version "0.1.0"})
+
+(def protocol-versions
+  "Newest first; we answer with the client's version when we support it."
+  ["2025-11-25" "2025-06-18" "2025-03-26" "2024-11-05"])
+
+(def instructions
+  "Backtest trading strategies on stored market data (equities via yahoo, crypto via binance).
+Typical flow: list_strategies → run_backtest → get_backtest for stats/trades. Runs are
+deduplicated: an identical request (same normalized spec, same data, same engine code)
+returns the stored result instantly. Missing market data is ingested automatically on
+first use; use list_series to see what is stored.")
+
+;; ── tools ───────────────────────────────────────────────────────────────────
+
+(defn- input-schema [malli-schema]
+  (mjs/transform malli-schema))
+
+(defn- run-summary
+  "Registry row → compact, agent-friendly map (no equity curve, no trades)."
+  [run]
+  (-> run
+      (dissoc :worker :data)
+      (update :result #(some-> % (select-keys [:metrics :stats])))
+      (cond-> (nil? (:result run)) (dissoc :result))))
+
+(defn- symbols-arg [{:keys [symbol symbols]}]
+  (vec (or (not-empty symbols) (when symbol [symbol]))))
+
+(defn tools
+  "Tool definitions: MCP metadata + :handler (fn [sys args] -> JSON-able value)."
+  []
+  [{:name "list_strategies"
+    :title "List strategies"
+    :description "Strategies the engine can run, with their parameters, types and defaults."
+    :inputSchema {:type "object" :properties {}}
+    :annotations {:readOnlyHint true}
+    :handler (fn [sys _] {:strategies (backtests/strategies sys)})}
+
+   {:name "run_backtest"
+    :title "Run backtest"
+    :description (str "Run a strategy over one symbol's stored bars and return headline metrics "
+                      "and the full stats table. Returns the stored result if an identical run "
+                      "exists. If the run doesn't finish within wait_seconds, the status is "
+                      "queued/running; poll get_backtest with the returned id.")
+    :inputSchema (input-schema
+                  (-> schemas/BacktestRequest
+                      (mu/optional-keys [:symbols])
+                      (mu/merge [:map
+                                 [:symbol {:optional true} [:string {:description "Shorthand for symbols: [symbol]"}]]
+                                 [:wait_seconds {:optional true :description "How long to wait (default 120)"}
+                                  [:int {:min 0 :max 600}]]])))
+    :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
+    :handler (fn [sys {:keys [wait_seconds] :as args}]
+               (let [req (-> args
+                             (dissoc :wait_seconds :symbol)
+                             (assoc :symbols (symbols-arg args)))]
+                 (run-summary (backtests/submit! sys req {:wait-ms (* 1000 (or wait_seconds 120))
+                                                          :result? true}))))}
+
+   {:name "get_backtest"
+    :title "Get backtest"
+    :description (str "One run by id: status, spec, metrics and stats. Optionally the trades "
+                      "(most recent first, limited) and a thinned equity curve.")
+    :inputSchema (input-schema
+                  [:map
+                   [:id :string]
+                   [:trades {:optional true :description "Include up to this many trades (default 0)"}
+                    [:int {:min 0 :max 5000}]]
+                   [:equity_points {:optional true
+                                    :description "Include the equity + buy&hold curve thinned to ~N points (default 0)"}
+                    [:int {:min 0 :max 5000}]]])
+    :annotations {:readOnlyHint true}
+    :handler (fn [sys {:keys [id trades equity_points]}]
+               (let [run (backtests/get-run sys id {:result? true
+                                                    :max-points (when (pos? (or equity_points 0))
+                                                                  equity_points)})]
+                 (when-not run
+                   (throw (ex-info (str "no backtest " id) {:type :bad-request})))
+                 (cond-> (run-summary run)
+                   (and (:result run) (pos? (or trades 0)))
+                   (assoc-in [:result :trades] (vec (take trades (rseq (vec (get-in run [:result :trades]))))))
+                   (and (:result run) (pos? (or equity_points 0)))
+                   (assoc-in [:result :equity] (get-in run [:result :equity])))))}
+
+   {:name "list_backtests"
+    :title "List backtests"
+    :description "Past runs (deduplicated), most recently requested first, with headline metrics."
+    :inputSchema (input-schema schemas/RunFilters)
+    :annotations {:readOnlyHint true}
+    :handler (fn [sys args] {:runs (mapv #(dissoc % :worker :data :spec) (backtests/list-runs sys args))})}
+
+   {:name "list_series"
+    :title "List stored data"
+    :description "Market-data series stored locally (source, symbol, interval) and their coverage."
+    :inputSchema {:type "object" :properties {}}
+    :annotations {:readOnlyHint true}
+    :handler (fn [{:keys [catalog]} _] {:series (catalog/all-series catalog)})}
+
+   {:name "ingest"
+    :title "Ingest market data"
+    :description (str "Fetch bars from an external feed into the local store (incremental: only "
+                      "missing ranges are fetched). Sources: yahoo (1d 1wk 1h), binance "
+                      "(1m 5m 15m 1h 4h 1d 1wk).")
+    :inputSchema (input-schema schemas/IngestRequest)
+    :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
+    :handler (fn [sys {:keys [symbols force] :as args}]
+               {:runs (mapv #(etl/ingest! sys (-> (select-keys args [:source :interval :start :end])
+                                                  (update :interval (fnil identity "1d"))
+                                                  (assoc :symbol % :force? (boolean force))))
+                            symbols)})}
+
+   {:name "list_dead_letters"
+    :title "List dead letters"
+    :description "Ingest failures (fetch errors, unparseable/invalid records) awaiting replay."
+    :inputSchema (input-schema [:map
+                                [:source {:optional true} :string]
+                                [:symbol {:optional true} :string]
+                                [:limit {:optional true} [:int {:min 1 :max 1000}]]])
+    :annotations {:readOnlyHint true}
+    :handler (fn [{:keys [catalog]} args] {:dead_letters (catalog/dead-letters catalog args)})}
+
+   {:name "retry_dead_letters"
+    :title "Retry dead letters"
+    :description "Replay dead letters through the current code (optionally only some ids or one source)."
+    :inputSchema (input-schema [:map
+                                [:ids {:optional true} [:vector :int]]
+                                [:source {:optional true} :string]])
+    :annotations {:readOnlyHint false :destructiveHint false :openWorldHint true}
+    :handler (fn [sys args] (etl/retry-dead-letters! sys args))}])
+
+(def ^:private tools-by-name (delay (into {} (map (juxt :name identity)) (tools))))
+
+(defn- tool-result [value error?]
+  (let [text (json/write-value-as-string value)]
+    (cond-> {:content [{:type "text" :text text}] :isError (boolean error?)}
+      (map? value) (assoc :structuredContent value))))
+
+(defn- call-tool [sys {:keys [name arguments]}]
+  (if-let [{:keys [handler]} (@tools-by-name name)]
+    (try
+      (tool-result (handler sys (or arguments {})) false)
+      (catch clojure.lang.ExceptionInfo e
+        (if (= :bad-request (:type (ex-data e)))
+          (tool-result {:error (ex-message e)} true)
+          (do (log/error e "MCP tool failed" name)
+              (tool-result {:error (ex-message e)} true))))
+      (catch Exception e
+        (log/error e "MCP tool failed" name)
+        (tool-result {:error (or (ex-message e) (str (class e)))} true)))
+    (throw (ex-info (str "unknown tool " name) {:rpc-code -32602}))))
+
+;; ── JSON-RPC ────────────────────────────────────────────────────────────────
+
+(defn- negotiate [requested]
+  (if (some #{requested} protocol-versions) requested (first protocol-versions)))
+
+(defn- dispatch [sys method params]
+  (case method
+    "initialize" {:protocolVersion (negotiate (:protocolVersion params))
+                  :capabilities {:tools {:listChanged false}}
+                  :serverInfo server-info
+                  :instructions instructions}
+    "ping" {}
+    "tools/list" {:tools (mapv #(dissoc % :handler) (tools))}
+    "tools/call" (call-tool sys params)
+    (throw (ex-info (str "method not found: " method) {:rpc-code -32601}))))
+
+(defn handle
+  "Handle one decoded JSON-RPC message (keyword keys). Returns the response map, or
+  nil for notifications and responses (which get no reply)."
+  [sys {:keys [jsonrpc id method params] :as msg}]
+  (cond
+    (not (map? msg))
+    {:jsonrpc "2.0" :id nil :error {:code -32600 :message "invalid request"}}
+
+    (nil? method) nil                                    ; a response to us: ignore
+
+    (not (contains? msg :id)) nil                        ; notification (initialized, cancelled…)
+
+    (not= "2.0" jsonrpc)
+    {:jsonrpc "2.0" :id id :error {:code -32600 :message "jsonrpc must be \"2.0\""}}
+
+    :else
+    (try {:jsonrpc "2.0" :id id :result (dispatch sys method params)}
+         (catch clojure.lang.ExceptionInfo e
+           (if-let [code (:rpc-code (ex-data e))]
+             {:jsonrpc "2.0" :id id :error {:code code :message (ex-message e)}}
+             (do (log/error e "MCP request failed" method)
+                 {:jsonrpc "2.0" :id id :error {:code -32603 :message (ex-message e)}})))
+         (catch Exception e
+           (log/error e "MCP request failed" method)
+           {:jsonrpc "2.0" :id id :error {:code -32603 :message (or (ex-message e) (str (class e)))}}))))
+
+(defn- decode [^String line]
+  (try (json/read-value line json/keyword-keys-object-mapper)
+       (catch Exception _ ::parse-error)))
+
+(def ^:private parse-error {:jsonrpc "2.0" :id nil :error {:code -32700 :message "parse error"}})
+
+;; ── transports ──────────────────────────────────────────────────────────────
+
+(defn serve-stdio!
+  "Read newline-delimited JSON-RPC from `in`, write responses to `out`. Requests run
+  concurrently (a long backtest doesn't block ping/listing); writes are serialized.
+  Returns when `in` closes."
+  [sys ^BufferedReader in ^Writer out]
+  (let [write! (fn [resp]
+                 (when resp
+                   (locking out
+                     (.write out (str (json/write-value-as-string resp) "\n"))
+                     (.flush out))))
+        pending (atom [])]
+    (loop []
+      (when-let [line (.readLine in)]
+        (when-not (str/blank? line)
+          (let [msg (decode line)]
+            (if (= ::parse-error msg)
+              (write! parse-error)
+              (swap! pending conj (future (write! (handle sys msg)))))))
+        (recur)))
+    (run! deref @pending)))
+
+(defn http-handler
+  "Ring handler for POST /mcp (Streamable HTTP transport, stateless, JSON responses).
+  Expects muuntaja-decoded :body-params."
+  [sys]
+  (fn [{:keys [body-params]}]
+    (cond
+      (nil? body-params) {:status 400 :body parse-error}
+      (sequential? body-params) {:status 400 :body {:jsonrpc "2.0" :id nil
+                                                    :error {:code -32600 :message "batches are not supported"}}}
+      :else (if-let [resp (handle sys body-params)]
+              {:status 200 :body resp}
+              {:status 202 :body nil}))))

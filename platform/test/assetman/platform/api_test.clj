@@ -1,24 +1,11 @@
 (ns assetman.platform.api-test
   (:require [assetman.platform.api :as api]
-            [assetman.platform.catalog :as catalog]
-            [assetman.platform.store :as store]
-            [assetman.platform.stub-engine :as stub]
-            [assetman.platform.system :as system]
-            [assetman.platform.test-util :refer [temp-dir]]
+            [assetman.platform.test-util :refer [seeded-system]]
             [clojure.test :refer [deftest is testing]]
             [jsonista.core :as json]
-            [ring.mock.request :as mock])
-  (:import (java.time LocalDate)))
+            [ring.mock.request :as mock]))
 
-(defn- app []
-  (let [sys (system/open {:data-dir (temp-dir) :engine (stub/stub (stub/new-state))})
-        series {:source "yahoo" :symbol "SPY" :interval "1d"}]
-    (store/write-bars! (:data-dir sys) series
-                       (for [i (range 30)]
-                         {:ts (.atStartOfDay (.plusDays (LocalDate/parse "2024-01-01") i))
-                          :open 1.0 :high 1.0 :low 1.0 :close 1.0 :adj-close nil :volume 1.0}))
-    (catalog/upsert-series! (:catalog sys) series (store/series-stats (:data-dir sys) series))
-    (api/handler sys)))
+(defn- app [] (api/handler (seeded-system)))
 
 (defn- call [app req]
   (let [resp (app req)
@@ -66,3 +53,24 @@
     (let [spec (:json (call app (mock/request :get "/openapi.json")))]
       (is (contains? (:paths spec) (keyword "/api/backtests")))
       (is (contains? (:paths spec) (keyword "/api/backtests/{id}"))))))
+
+(deftest cross-origin-writes-refused
+  (let [app (app)
+        post #(-> (mock/json-body (mock/request :post "/api/backtests")
+                                  {:strategy "ma_crossover" :symbols ["SPY"] :wait 5})
+                  (mock/header "host" "127.0.0.1:8080")
+                  (mock/header "origin" %))]
+    (is (= 403 (:status (app (post "https://evil.example")))))
+    (is (= 200 (:status (app (post "http://127.0.0.1:8080")))))
+    (is (= 200 (:status (app (post "http://localhost:3000")))))
+    (testing "reads from other origins are fine (the browser blocks reading the response)"
+      (is (= 200 (:status (app (-> (mock/request :get "/api/strategies")
+                                   (mock/header "origin" "https://evil.example")))))))))
+
+(deftest equity-downsampling
+  (let [app (app)
+        id (get-in (call app (mock/json-body (mock/request :post "/api/backtests")
+                                             {:strategy "ma_crossover" :symbols ["SPY"] :wait 5}))
+                   [:json :id])]
+    (is (= 1 (count (get-in (call app (mock/request :get (str "/api/backtests/" id "?points=10")))
+                            [:json :result :equity :values]))))))
