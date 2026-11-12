@@ -8,6 +8,20 @@ Allocation model (sleeves):
     `rebalance`, on the first bar of every period for each held asset, resetting
     drifted positions to their targets.
 All assets share one cash pool; within a bar sells execute before buys.
+
+Execution (see `simulate`):
+  - "next_open" (default): a position decided on bar t's close is filled at bar t+1's
+    open, so a strategy never trades at a price it used to make the decision;
+  - "close": filled at the signal bar's close (optimistic; the old behavior).
+  Fills pay `slippage` (fraction of price, adverse) plus `fees` (fraction of value).
+
+Annualization: periods per year are measured from the bars themselves (bars per
+calendar year over the run), so daily equities annualize with ~252 periods, daily
+crypto with 365, and intraday bars with however many actually trade. Durations in
+the stats are calendar time.
+
+Trades are reported per position (entry until fully closed), so rebalancing adds
+to or trims a position without counting as extra trades.
 """
 
 from __future__ import annotations
@@ -19,6 +33,24 @@ import pandas as pd
 import vectorbt as vbt
 
 REBALANCE = {"weekly": "W", "monthly": "M", "quarterly": "Q", "yearly": "Y"}
+EXECUTION = ("next_open", "close")
+
+
+def periods_per_year(index: pd.DatetimeIndex) -> float | None:
+    """Bars per calendar year observed in `index` (None with fewer than 2 bars)."""
+    if len(index) < 2:
+        return None
+    years = (index[-1] - index[0]) / pd.Timedelta(days=365.25)
+    return (len(index) - 1) / years if years > 0 else None
+
+
+def bar_freq(index: pd.DatetimeIndex, fallback: str = "1D") -> pd.Timedelta:
+    """Average calendar time per bar, scaled so vectorbt's 365-day year yields
+    `periods_per_year` periods (its ann_factor = year_freq / freq)."""
+    ppy = periods_per_year(index)
+    if not ppy:
+        return pd.Timedelta(fallback)
+    return (pd.Timedelta(days=365) / ppy).round("s")
 
 
 def normalize_weights(columns: list[str], weights: Mapping[str, float] | None) -> pd.Series:
@@ -67,22 +99,37 @@ def simulate(
     position: pd.DataFrame,
     weights: pd.Series,
     *,
+    open: pd.DataFrame | None = None,  # noqa: A002 - mirrors the OHLC column name
+    execution: str = "next_open",
     rebalance: str | None = None,
     init_cash: float = 10_000.0,
     fees: float = 0.001,
-    freq: str = "1D",
+    slippage: float = 0.0005,
+    freq: str | pd.Timedelta | None = None,
 ) -> vbt.Portfolio:
-    size = order_targets(position, weights, rebalance)
+    if execution not in EXECUTION:
+        raise ValueError(f"unknown execution {execution!r}; available: {list(EXECUTION)}")
+    if execution == "next_open":
+        if open is None:
+            raise ValueError("next_open execution needs open prices")
+        held = position.shift(1, fill_value=False).astype(bool)
+        price = open
+    else:
+        held, price = position, close
+    size = order_targets(held, weights, rebalance)
     return vbt.Portfolio.from_orders(
         close,
         size,
         size_type="targetpercent",
+        price=price,
         group_by=True,
         cash_sharing=True,
         call_seq="auto",
         init_cash=init_cash,
         fees=fees,
-        freq=freq,
+        slippage=slippage,
+        freq=freq if freq is not None else bar_freq(close.index),
+        trades_type="positions",
     )
 
 

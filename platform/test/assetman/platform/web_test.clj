@@ -16,6 +16,7 @@
       (let [r (app (mock/request :get "/"))]
         (is (= 200 (:status r)))
         (is (str/includes? (body r) "name=\"p.ma_crossover.fast\""))
+        (is (str/includes? (body r) "<select id=\"f-ma_crossover-execution\" name=\"p.ma_crossover.execution\">"))
         (is (str/includes? (body r) "<option selected=\"selected\" value=\"ma_crossover\">"))))
     (testing "submitting redirects to the run, which renders results"
       (let [r (submit app {"strategy" "ma_crossover" "symbols" "SPY" "source" "yahoo" "interval" "1d"

@@ -34,6 +34,20 @@
     (is (= (LocalDateTime/parse "2024-10-28T13:30")
            (:ts (source/record->bar src {:interval "1h"} rec))))))
 
+(deftest yahoo-weekly-in-progress-bar-updates-its-week
+  ;; Monday 2026-11-02, Monday 2026-11-09, then the live bar stamped Wednesday 2026-11-11
+  ;; (09:30 New York each). The live bar must replace the 11-09 week, not add a week.
+  (let [ts [1793629800 1794234600 1794407400]
+        payload {"chart" {"result" [{"meta" {"exchangeTimezoneName" "America/New_York"}
+                                     "timestamp" ts
+                                     "indicators" {"quote" [{"open" [10 20 30] "high" [10 20 30] "low" [10 20 30]
+                                                             "close" [10 20 30] "volume" [1 1 1]}]
+                                                   "adjclose" [{"adjclose" [10 20 30]}]}}]}}
+        bars (map :bar (run-serializer (yahoo/->Yahoo) {:symbol "SPY" :interval "1wk"} payload))]
+    (is (= [(LocalDateTime/parse "2026-11-02T00:00") (LocalDateTime/parse "2026-11-09T00:00")]
+           (map :ts bars)))
+    (is (= [10.0 30.0] (map :close bars)) "the latest data for the week wins")))
+
 (deftest yahoo-api-error-is-not-retryable
   (let [e (try (source/records (yahoo/->Yahoo) {}
                                {"chart" {"result" nil "error" {"code" "Not Found" "description" "No data found"}}})

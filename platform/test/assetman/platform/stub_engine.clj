@@ -6,7 +6,8 @@
   [{:name "ma_crossover" :doc "stub"
     :params [{:name "fast" :type "integer" :default 20}
              {:name "slow" :type "integer" :default 50}
-             {:name "fees" :type "number" :default 0.001}]}])
+             {:name "fees" :type "number" :default 0.001}
+             {:name "execution" :type "string" :default "next_open" :choices ["next_open" "close"]}]}])
 
 (defn stub
   "state atom keys: :calls (vector of specs), :version, :fail? , :latch (promise to block on)"

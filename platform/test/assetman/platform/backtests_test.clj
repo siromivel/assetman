@@ -31,11 +31,11 @@
     (is (= {:strategy "ma_crossover" :symbols ["SPY"] :source "yahoo" :interval "1d"
             :start "2024-01-01T00:00:00" :end nil :offline false
             :weights {"SPY" 1.0} :rebalance nil
-            :params {"fast" 10 "slow" 50 "fees" 0.001}}
+            :params {"fast" 10 "slow" 50 "fees" 0.001 "execution" "next_open"}}
            (bt/normalize sys (assoc req :start "2024-01-01" :params {:fast 10.0}))))
     (testing "explicit defaults and implicit defaults are the same run"
       (is (= (bt/normalize sys req)
-             (bt/normalize sys (assoc req :params {:fast 20 :slow 50 :fees 0.001})))))
+             (bt/normalize sys (assoc req :params {:fast 20 :slow 50 :fees 0.001 :execution "next_open"})))))
     (testing "invalid requests are 400s"
       (doseq [bad [(assoc req :strategy "nope")
                    (assoc req :params {:fsat 1})
@@ -47,6 +47,7 @@
                    (assoc req :symbols ["A" "B"] :weights {:A 1 :B 0})
                    (assoc req :symbols ["A" "B"] :weights {:A 1 :B 1 :C 1})
                    (assoc req :rebalance "hourly")
+                   (assoc req :params {:execution "tomorrow"})
                    (assoc req :interval "7m")
                    (assoc req :start "last tuesday")]]
         (is (= :bad-request (:type (ex-data (try (bt/normalize sys bad) nil

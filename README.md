@@ -33,6 +33,26 @@ DataFrame, one column per asset, True where it wants to be long. Sizing and allo
 belong to the portfolio builder (`engine/src/assetman/portfolio.py`), so every strategy
 works on one ticker or many.
 
+## Execution model
+
+What a backtest assumes, and the params that control it:
+
+| Param       | Default     | Meaning                                                                  |
+| ----------- | ----------- | ------------------------------------------------------------------------ |
+| `execution` | `next_open` | Decide on bar t's close, fill at bar t+1's open. `close` fills on the signal bar (optimistic) |
+| `slippage`  | `0.0005`    | 5 bps adverse price move on every fill                                   |
+| `fees`      | `0.001`     | 10 bps of traded value per fill                                          |
+| `init_cash` | `10000`     | starting capital                                                         |
+
+- Prices are split- and dividend-adjusted. Opens are scaled by the same factor as closes.
+- **Annualization** uses the bars actually present (bars per calendar year), so daily
+  equities get about 252 periods a year, daily crypto 365, and intraday whatever trades.
+  Durations in the stats are calendar time.
+- **Trades** are whole positions, from entry until fully closed, so rebalancing doesn't
+  inflate trade counts or win rate.
+- **Costs matter at high turnover.** Hourly BTC `ma_crossover` makes about 230% with free
+  fills and about 28% with 5 bps slippage, because it does roughly 950 round trips.
+
 ## Portfolios
 
 A run with several tickers is **one portfolio with shared cash**:
@@ -69,7 +89,8 @@ Source (per feed)                 etl.clj                              data/
 - **Sources:** `yahoo` (equities/ETFs/indices: 1d, 1wk, 1h) and `binance` (crypto spot:
   1m–1wk). To add a feed, implement `assetman.platform.source/Source` and register it in
   `system.clj/sources`.
-- **Canonical bars:** `ts` (UTC; daily and weekly bars use the exchange-local session date),
+- **Canonical bars:** `ts` (UTC; daily bars use the exchange-local session date, weekly bars
+  the Monday their week starts on),
   OHLC, `adj_close` (nullable), `volume`. Defined in `bars.clj`. The engine reads them in
   `engine/src/assetman/data.py`.
 - **Incremental:** ingest fetches only what's missing, re-pulling a 2-bar overlap at the end
