@@ -74,3 +74,29 @@
                    [:json :id])]
     (is (= 1 (count (get-in (call app (mock/request :get (str "/api/backtests/" id "?points=10")))
                             [:json :result :equity :values]))))))
+
+(deftest sweeps-and-lockbox
+  (let [app (app)
+        post (fn [path body] (call app (mock/json-body (mock/request :post path) body)))
+        put (fn [path body] (call app (mock/json-body (mock/request :put path) body)))]
+    (testing "lockbox"
+      (is (= {:lockbox nil :evaluations 0} (:json (call app (mock/request :get "/api/lockbox")))))
+      (is (= 400 (:status (put "/api/lockbox" {:start "not a date"}))))
+      (is (= "2024-01-20T00:00:00" (get-in (put "/api/lockbox" {:start "2024-01-20"}) [:json :lockbox :start]))))
+    (let [sw (post "/api/sweeps" {:strategy "ma_crossover" :symbols ["SPY"] :grid {:fast [5 10]} :wait 10})
+          id (get-in sw [:json :id])
+          best (get-in sw [:json :best :run])]
+      (is (= 200 (:status sw)))
+      (is (= 2 (count (get-in sw [:json :cells]))))
+      (is (= "2024-01-20T00:00:00" (get-in sw [:json :spec :end])))
+      (is (= "research" (get-in sw [:json :best :holdout :period])))
+      (is (= id (get-in (call app (mock/request :get (str "/api/sweeps/" id))) [:json :id])))
+      (is (= [id] (map :id (:json (call app (mock/request :get "/api/sweeps"))))))
+      (is (= 404 (:status (call app (mock/request :get "/api/sweeps/nope")))))
+      (is (= 400 (:status (post "/api/sweeps" {:strategy "ma_crossover" :symbols ["SPY"] :grid {:nope [1]}}))))
+      (testing "evaluate the best cell on the holdout"
+        (let [h (post (str "/api/backtests/" best "/holdout") {:wait 10})]
+          (is (= 200 (:status h)))
+          (is (= 1 (get-in h [:json :holdout :evaluation])))
+          (is (= 1 (get-in (call app (mock/request :get "/api/lockbox")) [:json :evaluations]))))))
+    (is (nil? (get-in (call app (mock/request :delete "/api/lockbox")) [:json :lockbox])))))

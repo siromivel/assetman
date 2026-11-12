@@ -74,3 +74,50 @@
     (is (= 404 (:status (app (mock/request :get "/runs/nope")))))
     (is (str/includes? (body (app (mock/request :get "/data"))) "SPY"))
     (is (= 200 (:status (app (mock/request :get "/static/app.js")))))))
+
+(defn- post [app path form]
+  (app (-> (mock/request :post path form) (mock/header "host" "localhost"))))
+
+(deftest sweeps-and-lockbox-pages
+  (let [app (api/handler (seeded-system))]
+    (testing "the data page reserves a lockbox"
+      (is (str/includes? (body (app (mock/request :get "/data"))) "No lockbox"))
+      (is (= 303 (:status (post app "/data/lockbox" {"start" "2024-01-20" "note" "holdout"}))))
+      (let [page (body (app (mock/request :get "/data")))]
+        (is (str/includes? page "Data from <b>2024-01-20</b> on is the holdout"))
+        (is (str/includes? page "Not evaluated yet"))))
+    (testing "the form's sweep field runs a sweep and shows a heatmap"
+      (let [r (submit app {"strategy" "ma_crossover" "symbols" "SPY" "grid" "fast=5,10\nslow=40:60:20"})
+            loc (get-in r [:headers "Location"])]
+        (is (re-matches #"/sweeps/[0-9a-f]{24}" loc))
+        (let [page (loop [n 0]
+                     (let [page (body (app (mock/request :get loc)))]
+                       (if (and (str/includes? page "refresh") (< n 50))
+                         (do (Thread/sleep 100) (recur (inc n)))
+                         page)))]
+          (is (str/includes? page "<table aria-label=\"Sharpe by fast and slow\" class=\"heatmap\">"))
+          (is (str/includes? page "Best by Sharpe"))
+          (is (str/includes? page "variants tried on this data"))
+          (is (str/includes? page "Evaluate on holdout"))
+          (is (= 4 (count (re-seq #"data-tip=" page))))
+          (testing "edit & re-run carries the grid"
+            (is (str/includes? page "grid=fast%3D5%2C10%0Aslow%3D40%2C60"))))
+        (is (str/includes? (body (app (mock/request :get "/sweeps"))) "fast (2) × slow (2)"))
+        (is (str/includes? (body (app (mock/request :get (str loc "?metric=total_return_pct"))))
+                           "Total return by fast and slow"))))
+    (testing "a sweep can't also be per-ticker"
+      (is (= 400 (:status (submit app {"strategy" "ma_crossover" "symbols" "SPY, QQQ" "mode" "separate"
+                                       "grid" "fast=5,10"})))))
+    (testing "a run page offers the holdout; evaluating shows research vs holdout"
+      (let [loc (get-in (submit app {"strategy" "ma_crossover" "symbols" "QQQ"}) [:headers "Location"])
+            page (body (app (mock/request :get loc)))]
+        (is (str/includes? page "Holdout untouched"))
+        (is (str/includes? page "data-confirm="))
+        (let [h (post app (str loc "/holdout") {})
+              hpage (body (app (mock/request :get (get-in h [:headers "Location"]))))]
+          (is (= 303 (:status h)))
+          (is (str/includes? hpage "Research vs holdout"))
+          (is (str/includes? hpage "Out-of-sample"))
+          (is (str/includes? hpage "class=\"tag\">holdout")))
+        (is (str/includes? (body (app (mock/request :get loc))) "Evaluated on the holdout"))))
+    (is (= 404 (:status (app (mock/request :get "/sweeps/nope")))))))

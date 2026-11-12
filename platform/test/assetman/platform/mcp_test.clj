@@ -77,3 +77,15 @@
     (is (= 405 (:status (app (mock/request :get "/mcp")))))
     (is (= 403 (:status (app (-> (mock/json-body (mock/request :post "/mcp") {:jsonrpc "2.0" :id 1 :method "ping"})
                                  (mock/header "origin" "https://evil.example"))))))))
+
+(deftest sweep-and-holdout-tools
+  (let [sys (seeded-system)
+        sw (:structuredContent (call-tool sys "run_sweep" {:strategy "ma_crossover" :symbols ["SPY"]
+                                                           :grid {:fast [5 10]}}))]
+    (is (= 2 (count (:cells sw))))
+    (is (= (:id sw) (get-in (call-tool sys "get_sweep" {:id (:id sw)}) [:structuredContent :id])))
+    (is (= {:lockbox nil :evaluations 0} (:structuredContent (call-tool sys "get_lockbox" {}))))
+    (testing "no lockbox, nothing to evaluate on"
+      (let [r (call-tool sys "evaluate_holdout" {:id (get-in sw [:best :run])})]
+        (is (true? (:isError r)))
+        (is (str/includes? (get-in r [:content 0 :text]) "no lockbox"))))))

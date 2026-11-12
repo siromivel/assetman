@@ -7,8 +7,11 @@
   (:require [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
+            [assetman.platform.lockbox :as lockbox]
             [assetman.platform.mcp :as mcp]
-            [assetman.platform.schemas :refer [BacktestRequest IngestRequest RunFilters UniverseRequest]]
+            [assetman.platform.schemas :refer [BacktestRequest IngestRequest LockboxRequest RunFilters SweepRequest
+                                               UniverseRequest]]
+            [assetman.platform.sweeps :as sweeps]
             [assetman.platform.universes :as universes]
             [assetman.platform.web :as web]
             [clojure.string :as str]
@@ -46,6 +49,15 @@
     (ok (run-view run))
     {:status 404 :body {:error (str "no backtest " id)}}))
 
+(def ^:private Wait
+  [:wait {:optional true :description "Seconds to wait for completion (default 0)"} [:int {:min 0 :max 600}]])
+
+(defn- sweep-view [sw]
+  (-> sw
+      (assoc :links {:self (str "/api/sweeps/" (:id sw))})
+      (update :cells (fn [cs] (some->> cs (mapv #(assoc % :links {:run (str "/api/backtests/" (:run %))})))))
+      (cond-> (nil? (:cells sw)) (dissoc :cells))))
+
 (defn routes [{:keys [catalog] :as sys}]
   [["/openapi.json"
     {:get {:no-doc true
@@ -68,9 +80,7 @@
       :post {:summary "Run a backtest (returns the existing run if an identical one exists)"
              :description "202 while queued/running; poll the returned link. Pass `wait` to block."
              :tags #{"backtests"}
-             :parameters {:body (conj BacktestRequest
-                                      [:wait {:optional true :description "Seconds to wait for completion (default 0)"}
-                                       [:int {:min 0 :max 600}]])}
+             :parameters {:body (conj BacktestRequest Wait)}
              :handler (partial submit-backtest sys)}}]
 
     ["/backtests/:id"
@@ -84,6 +94,55 @@
                                            :description "thin the equity curve to about this many points"}
                                   [:int {:min 10}]]]}
             :handler (partial get-backtest sys)}}]
+
+    ["/backtests/:id/holdout"
+     {:post {:summary "Evaluate a finished research run on the lockbox (holdout)"
+             :description (str "Runs the same configuration on the holdout period and records the evaluation. "
+                               "Only the first evaluation of a holdout is a clean out-of-sample test; the "
+                               "result's holdout.evaluation says which one this was.")
+             :tags #{"lockbox"}
+             :parameters {:path [:map [:id :string]] :body [:map Wait]}
+             :handler (fn [{{{:keys [id]} :path {:keys [wait]} :body} :parameters}]
+                        (let [run (lockbox/evaluate! sys id {:wait-ms (* 1000 (or wait 0)) :result? (pos? (or wait 0))})]
+                          {:status (if (#{"done" "failed"} (:status run)) 200 202) :body (run-view run)}))}}]
+
+    ["/sweeps"
+     {:get {:summary "Parameter sweeps, most recently requested first"
+            :tags #{"sweeps"}
+            :parameters {:query [:map [:limit {:optional true} [:int {:min 1 :max 500}]]]}
+            :handler (fn [{{q :query} :parameters}] (ok (mapv sweep-view (sweeps/list-sweeps sys q))))}
+      :post {:summary "Run a backtest over a grid of parameter values"
+             :description (str "Each cell is an ordinary (deduplicated) backtest. The response "
+                               "marks the best cell by Sharpe with its deflated Sharpe, which "
+                               "accounts for every cell tried. 202 while cells are pending.")
+             :tags #{"sweeps"}
+             :parameters {:body (conj SweepRequest Wait)}
+             :handler (fn [{{body :body} :parameters}]
+                        (let [sw (sweeps/submit! sys (dissoc body :wait) {:wait-ms (* 1000 (:wait body 0))})]
+                          {:status (if (= "running" (:status sw)) 202 200) :body (sweep-view sw)}))}}]
+
+    ["/sweeps/:id"
+     {:get {:summary "One sweep with every cell's status and metrics"
+            :tags #{"sweeps"}
+            :parameters {:path [:map [:id :string]]}
+            :handler (fn [{{{:keys [id]} :path} :parameters}]
+                       (if-let [sw (sweeps/get-sweep sys id)]
+                         (ok (sweep-view sw))
+                         {:status 404 :body {:error (str "no sweep " id)}}))}}]
+
+    ["/lockbox"
+     {:get {:summary "The holdout period reserved from research, and how often it was evaluated"
+            :tags #{"lockbox"}
+            :handler (fn [_] (ok (lockbox/status sys)))}
+      :put {:summary "Reserve data from a date on as the holdout"
+            :description "Refused if finished runs already read that data, unless force is set."
+            :tags #{"lockbox"}
+            :parameters {:body LockboxRequest}
+            :handler (fn [{{{:keys [start] :as b} :body} :parameters}]
+                       (ok (lockbox/reserve! sys start b)))}
+      :delete {:summary "Remove the lockbox (all data becomes research data)"
+               :tags #{"lockbox"}
+               :handler (fn [_] (ok (lockbox/clear! sys)))}}]
 
     ["/universes"
      {:get {:summary "Point-in-time universes (names, member counts)"

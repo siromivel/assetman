@@ -209,8 +209,49 @@ function tableView(ts, series, intraday) {
   return det;
 }
 
+// ── confirm before recorded/destructive actions (holdout evaluation, removing the lockbox) ──
+function initConfirms() {
+  document.querySelectorAll("form[data-confirm]").forEach((f) => {
+    f.addEventListener("submit", (ev) => {
+      if (!window.confirm(f.dataset.confirm)) ev.preventDefault();
+    });
+  });
+}
+
+// ── heatmap cells: hover/focus tooltip with the cell's params and metrics ──
+function initCellTips() {
+  const cells = document.querySelectorAll("[data-tip]");
+  if (!cells.length) return;
+  const tip = document.createElement("div");
+  tip.className = "tooltip cell-tip";
+  tip.hidden = true;
+  document.body.appendChild(tip);
+  const show = (a) => {
+    tip.textContent = a.dataset.tip;
+    tip.hidden = false;
+    const r = a.getBoundingClientRect();
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    let x = r.left + r.width / 2 - w / 2;
+    x = Math.max(8, Math.min(x, window.innerWidth - w - 8));
+    const y = r.top - h - 6 < 8 ? r.bottom + 6 : r.top - h - 6;
+    tip.style.left = x + "px";
+    tip.style.top = y + "px";
+  };
+  const hide = () => { tip.hidden = true; };
+  cells.forEach((a) => {
+    a.removeAttribute("title");
+    a.addEventListener("pointerenter", () => show(a));
+    a.addEventListener("pointerleave", hide);
+    a.addEventListener("focus", () => show(a));
+    a.addEventListener("blur", hide);
+  });
+  window.addEventListener("scroll", hide, { passive: true });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   initForms();
+  initConfirms();
+  initCellTips();
   const root = document.getElementById("equity-chart");
   const data = document.getElementById("equity-data");
   if (root && data) {

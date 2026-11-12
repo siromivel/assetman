@@ -46,12 +46,29 @@
    ;; {symbol, from, to}; to exclusive, null = still a member).
    "CREATE TABLE IF NOT EXISTS universes (
       name TEXT PRIMARY KEY, description TEXT, members TEXT NOT NULL,
-      created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"])
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+   ;; Small JSON settings (the lockbox).
+   "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT NOT NULL)"
+   ;; Each time a research run was evaluated on the holdout ("opening the lockbox").
+   "CREATE TABLE IF NOT EXISTS lockbox_openings (
+      id INTEGER PRIMARY KEY, lockbox_start TEXT NOT NULL,
+      research_run TEXT NOT NULL, holdout_run TEXT NOT NULL,
+      opened_at TEXT NOT NULL, UNIQUE (research_run, holdout_run))"
+   ;; Parameter sweeps: a grid of params over one base spec; each cell is a backtest.
+   "CREATE TABLE IF NOT EXISTS sweeps (
+      id TEXT PRIMARY KEY, strategy TEXT NOT NULL, symbols TEXT NOT NULL,
+      source TEXT, interval TEXT, spec TEXT NOT NULL, grid TEXT NOT NULL,
+      cells TEXT NOT NULL,             -- JSON [{params: {swept param: value}, run: backtest id}]
+      created_at TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 1, last_requested_at TEXT NOT NULL)"
+   "CREATE INDEX IF NOT EXISTS sweeps_recent ON sweeps (last_requested_at)"])
 
 (defn- now [] (str (Instant/now)))
 
 (defn open! [path]
-  (let [ds (jdbc/get-datasource {:dbtype "sqlite" :dbname (str path) :busy_timeout 5000})]
+  (let [ds (jdbc/get-datasource {:dbtype "sqlite" :dbname (str path) :busy_timeout 5000
+                                    ;; take the write lock at BEGIN: a read-then-write transaction
+                                    ;; can't be upgraded once another connection has written (WAL)
+                                    :transaction_mode "IMMEDIATE"})]
     (doseq [stmt ddl] (jdbc/execute! ds [stmt]))
     ds))
 
@@ -140,13 +157,87 @@
                                   (concat (mapcat rest clauses) [limit])) opts))))
 
 (defn backtest-family
-  "Finished runs of the same strategy on the same tickers, interval and source: the
-  variants tried on this data (any params, ranges, weights). For selection-bias stats."
+  "Finished research runs of the same strategy on the same tickers, interval and
+  source: the variants tried on this data (any params, ranges, weights). For
+  selection-bias stats; holdout evaluations aren't variants."
   [ds {:keys [strategy symbols interval source]}]
   (mapv decode-backtest
         (jdbc/execute! ds ["SELECT id, metrics, spec FROM backtests
-                            WHERE strategy=? AND symbols=? AND interval=? AND source=? AND status='done'"
+                            WHERE strategy=? AND symbols=? AND interval=? AND source=? AND status='done'
+                              AND json_extract(spec, '$.holdout') IS NULL"
                            strategy (json/write-value-as-string symbols) interval source] opts)))
+
+;; Runs by id (any order; missing ids are skipped).
+(defn backtests-by-id [ds ids]
+  (if (empty? ids)
+    []
+    (mapv decode-backtest
+          (jdbc/execute! ds (into [(str "SELECT * FROM backtests WHERE id IN ("
+                                        (str/join "," (repeat (count ids) "?")) ")")]
+                                  ids) opts))))
+
+(defn runs-reading-from
+  "Finished runs that read any bar at or after `ts` (per their data fingerprint)."
+  [ds ts]
+  (->> (jdbc/execute! ds ["SELECT id, spec, data FROM backtests WHERE status='done'"] opts)
+       (map decode-backtest)
+       (filterv (fn [{:keys [data]}]
+                  (some #(and (map? %) (:last_ts %) (not (neg? (compare (:last_ts %) ts))))
+                        (vals data))))))
+
+;; ── settings + lockbox ───────────────────────────────────────────────────────
+
+(defn setting [ds k]
+  (some-> (jdbc/execute-one! ds ["SELECT value FROM settings WHERE key=?" k] opts)
+          :value (json/read-value json/keyword-keys-object-mapper)))
+
+(defn put-setting! [ds k v]
+  (if (nil? v)
+    (jdbc/execute! ds ["DELETE FROM settings WHERE key=?" k])
+    (jdbc/execute! ds ["INSERT INTO settings (key, value, updated_at) VALUES (?,?,?)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+                       k (json/write-value-as-string v) (now)])))
+
+(defn add-opening!
+  "Record a holdout evaluation (idempotent per research/holdout run pair)."
+  [ds {:keys [lockbox-start research-run holdout-run]}]
+  (jdbc/execute! ds ["INSERT INTO lockbox_openings (lockbox_start, research_run, holdout_run, opened_at)
+                      VALUES (?,?,?,?) ON CONFLICT (research_run, holdout_run) DO NOTHING"
+                     lockbox-start research-run holdout-run (now)]))
+
+(defn openings
+  "Holdout evaluations, oldest first, with the holdout run's data fingerprint."
+  [ds]
+  (mapv #(update % :data (fn [d] (some-> d (json/read-value json/keyword-keys-object-mapper))))
+        (jdbc/execute! ds ["SELECT o.*, b.data FROM lockbox_openings o
+                            LEFT JOIN backtests b ON b.id = o.holdout_run ORDER BY o.id"] opts)))
+
+;; ── sweeps ───────────────────────────────────────────────────────────────────
+
+(defn- decode-sweep [row]
+  (when row
+    (reduce (fn [r k] (update r k #(json/read-value % json/keyword-keys-object-mapper)))
+            row [:symbols :spec :grid :cells])))
+
+(defn sweep [ds id]
+  (decode-sweep (jdbc/execute-one! ds ["SELECT * FROM sweeps WHERE id=?" id] opts)))
+
+(defn sweeps [ds {:keys [limit] :or {limit 50}}]
+  (mapv decode-sweep (jdbc/execute! ds ["SELECT * FROM sweeps ORDER BY last_requested_at DESC LIMIT ?" limit]
+                                    opts)))
+
+(defn put-sweep!
+  "Insert a sweep, or count another request for an identical one."
+  [ds {:keys [id spec grid cells]}]
+  (let [ts (now)]
+    (jdbc/execute! ds ["INSERT INTO sweeps (id, strategy, symbols, source, interval, spec, grid, cells,
+                          created_at, last_requested_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(id) DO UPDATE SET requests=requests+1, last_requested_at=excluded.last_requested_at"
+                       id (:strategy spec) (json/write-value-as-string (:symbols spec)) (:source spec)
+                       (:interval spec) (json/write-value-as-string spec) (json/write-value-as-string grid)
+                       (json/write-value-as-string cells) ts ts])
+    (sweep ds id)))
 
 ;; ── universes ────────────────────────────────────────────────────────────────
 

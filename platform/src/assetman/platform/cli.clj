@@ -4,7 +4,9 @@
             [assetman.platform.catalog :as catalog]
             [assetman.platform.engine :as engine]
             [assetman.platform.etl :as etl]
+            [assetman.platform.lockbox :as lockbox]
             [assetman.platform.mcp :as mcp]
+            [assetman.platform.sweeps :as sweeps]
             [assetman.platform.system :as system]
             [assetman.platform.universes :as universes]
             [clojure.pprint :as pp]
@@ -30,6 +32,11 @@ Commands:
   universe [list|show|set|delete] [NAME] [FILE.csv]
                               point-in-time universes (CSV: symbol,from,to)
   backtests [ID]              list past backtests, or show one
+  sweep STRATEGY SYMBOL... -g fast=5,10,20 -g slow=50:200:50
+                              backtest every combination of param values (lo:hi:step inclusive)
+  sweeps [ID]                 list past sweeps, or show one
+  lockbox [show|set DATE|clear|evaluate RUN_ID]
+                              holdout period hidden from research; evaluate a chosen run on it
 
 Sources: yahoo (1d 1wk 1h), binance (1m 5m 15m 1h 4h 1d 1wk)
 Run `platform <command> --help` for options.")
@@ -53,6 +60,9 @@ Run `platform <command> --help` for options.")
                 [nil "--symbol SYMBOL" "Filter by symbol"]]
    "dlq" [[nil "--all" "Include resolved letters"]
           ["-s" "--source SOURCE" "Filter by source"]]
+   "lockbox" [[nil "--force" "set: accept that finished runs already read this data"]
+              [nil "--note TEXT" "set: why this date"]]
+   "sweeps" [["-n" "--limit N" "How many" :default 20 :parse-fn parse-long]]
    "backtest" (into series-opts
                     [["-s" "--source SOURCE" "Data source" :default "yahoo"]
                      ["-p" "--param KEY=VALUE" "Strategy/portfolio param (repeatable)"
@@ -68,6 +78,11 @@ Run `platform <command> --help` for options.")
                      ["-u" "--universe NAME" "Point-in-time universe instead of SYMBOLs"]
                      [nil "--missing-data POLICY" "error (default) | exclude tickers without data"]
                      [nil "--offline" "Use synthetic prices (no data store)"]])})
+
+(def ^:private sweep-opts
+  (conj (get command-opts "backtest")
+        ["-g" "--grid PARAM=VALUES" "Swept param: 5,10,20 or lo:hi:step (repeatable; first varies slowest)"
+         :multi true :default [] :update-fn conj]))
 
 (defn- table [ks rows]
   (if (seq rows) (pp/print-table ks rows) (println "(none)")))
@@ -161,8 +176,108 @@ Run `platform <command> --help` for options.")
       (do (print-stats (get-in run [:result :stats]))
           (print-assets (get-in run [:result :assets]))
           (print-bias (:result run) (:selection run))
+          (case (get-in run [:holdout :period])
+            "research" (println (str "holdout: the run stops before " (subs (get-in run [:spec :end]) 0 10)
+                                     "; lockbox (from " (subs (get-in run [:holdout :lockbox_start]) 0 10)
+                                     ") untouched"))
+            "unprotected" (println "holdout: none reserved, every bar is in-sample (see `platform lockbox`)")
+            nil)
           0)
       (do (println (str "status: " (:status run) " " (:error run))) 1))))
+
+(defn- fmt [x] (cond (nil? x) "–" (integer? x) (str x) (number? x) (format "%.2f" (double x)) :else (str x)))
+
+(defn- print-selection [{:keys [trials psr dsr expected_max_sharpe]} ppy]
+  (when trials
+    (println (format "selection: %d variant(s) tried on this data; P(Sharpe>0)=%.2f, deflated=%.2f%s"
+                     trials (double (or psr 0)) (double (or dsr 0))
+                     (if (and expected_max_sharpe ppy)
+                       (format " (best of %d lucky variants would show Sharpe ~%.2f)"
+                               trials (* expected_max_sharpe (Math/sqrt ppy)))
+                       "")))))
+
+(defn- print-sweep [{:keys [id grid cells counts status best spec]}]
+  (println (str "sweep " id " · " (:strategy spec) " " (str/join "," (:symbols spec)) " "
+                (:interval spec) " · " status " " (pr-str counts)
+                (when (:end spec) (str " · research data until " (subs (:end spec) 0 10)))))
+  (let [ps (map :param grid)
+        rows (sort-by #(- (or (get-in % [:metrics :sharpe]) ##-Inf)) cells)]
+    (pp/print-table (concat (map keyword ps) [:sharpe :return_pct :max_dd_pct :trades :status :run])
+                    (for [{:keys [params metrics status run]} rows]
+                      (merge (update-keys params keyword)
+                             {:sharpe (fmt (:sharpe metrics)) :return_pct (fmt (:total_return_pct metrics))
+                              :max_dd_pct (fmt (:max_drawdown_pct metrics)) :trades (fmt (:trades metrics))
+                              :status status :run (or run "")}))))
+  (when best
+    (println)
+    (println (str "best by Sharpe: " (str/join " " (for [[k v] (:params best)] (str (name k) "=" v)))
+                  " → Sharpe " (fmt (get-in best [:metrics :sharpe])) " (run " (:run best) ")"))
+    (print-selection (:selection best) (get-in best [:metrics :periods_per_year]))
+    (when (= "research" (get-in best [:holdout :period]))
+      (println (str "holdout: `platform lockbox evaluate " (:run best) "` tests it out of sample "
+                    "(do this once, for the configuration you commit to)")))))
+
+(defn- sweep [sys [strategy & symbols]
+              {:keys [grid source interval start end param weight rebalance offline universe missing-data]}]
+  (when-not (and strategy (or (seq symbols) universe) (seq grid))
+    (throw (ex-info "usage: sweep STRATEGY SYMBOL... -g fast=5,10,20 -g slow=50:200:50 [backtest options]"
+                    {:usage true})))
+  (let [sw (sweeps/submit! sys {:strategy strategy :symbols (vec symbols) :source source
+                                :interval interval :start start :end end
+                                :weights weight :rebalance rebalance
+                                :universe universe :missing_data missing-data
+                                :params param :offline (boolean offline)
+                                :grid (sweeps/parse-grid (str/join ";" grid))}
+                           {:wait-ms (* 6 60 60 1000)})]
+    (print-sweep sw)
+    (if (= "failed" (:status sw)) 1 0)))
+
+(defn- show-sweeps [sys [id] opts]
+  (if id
+    (if-let [sw (sweeps/get-sweep sys id)]
+      (do (print-sweep sw) 0)
+      (do (println "no such sweep" id) 1))
+    (do (table [:id :strategy :symbols :interval :cells :status :best_sharpe :last_requested_at]
+               (for [{:keys [id strategy symbols interval counts status best last_requested_at]}
+                     (sweeps/list-sweeps sys opts)]
+                 {:id id :strategy strategy :symbols (str/join "," symbols) :interval interval
+                  :cells (reduce + (vals counts)) :status status
+                  :best_sharpe (fmt (get-in best [:metrics :sharpe])) :last_requested_at last_requested_at}))
+        0)))
+
+(defn- print-lockbox [{:keys [lockbox evaluations]}]
+  (if-let [{:keys [start set_at note forced_over_runs]} lockbox]
+    (do (println (str "lockbox: data from " (subs start 0 10) " on is the holdout (set " set_at ")"
+                      (when note (str " — " note))))
+        (when (pos? (or forced_over_runs 0))
+          (println (str "  forced: " forced_over_runs " run(s) had already read this data")))
+        (println (str "  evaluated " evaluations " time(s)"
+                      (when (pos? evaluations) "; only the first evaluation was a clean out-of-sample test"))))
+    (println "no lockbox: every bar is research data (set one with `platform lockbox set YYYY-MM-DD`)")))
+
+(defn- lockbox-cmd [sys [sub arg] {:keys [force note]}]
+  (case (or sub "show")
+    "show" (do (print-lockbox (lockbox/status sys)) 0)
+    "set" (do (when-not arg (throw (ex-info "usage: lockbox set YYYY-MM-DD [--force]" {:usage true})))
+              (print-lockbox (lockbox/reserve! sys arg {:force force :note note})) 0)
+    "clear" (do (print-lockbox (lockbox/clear! sys)) 0)
+    "evaluate" (do (when-not arg (throw (ex-info "usage: lockbox evaluate RUN_ID" {:usage true})))
+                   (let [run (lockbox/evaluate! sys arg {:wait-ms (* 60 60 1000) :result? true})
+                         {:keys [evaluation evaluations research_metrics]} (:holdout run)]
+                     (println (str "holdout run " (:id run) " · evaluation " evaluation " of " evaluations
+                                   (when (and evaluation (> evaluation 1))
+                                     " — not a clean out-of-sample test: earlier evaluations saw this data")))
+                     (if (= "done" (:status run))
+                       (do (pp/print-table [:metric :research :holdout]
+                                           (for [[k label] [[:total_return_pct "total return %"]
+                                                            [:benchmark_return_pct "buy & hold %"]
+                                                            [:sharpe "sharpe"] [:max_drawdown_pct "max drawdown %"]
+                                                            [:trades "trades"]]]
+                                             {:metric label :research (fmt (get research_metrics k))
+                                              :holdout (fmt (get-in run [:metrics k]))}))
+                           0)
+                       (do (println (str "status: " (:status run) " " (:error run))) 1))))
+    (throw (ex-info (str "unknown lockbox subcommand " sub) {:usage true}))))
 
 (defn- show-backtests [sys [id] opts]
   (if id
@@ -200,7 +315,7 @@ Run `platform <command> --help` for options.")
   "CLI entry point returning an exit code (REPL-friendly; -main exits with it)."
   [& args]
   (let [[cmd & more] args
-        spec (get command-opts cmd)]
+        spec (if (= "sweep" cmd) sweep-opts (get command-opts cmd))]
     (if (or (nil? spec) (#{"-h" "--help"} cmd))
       (do (println usage-text) (if (nil? cmd) 1 0))
       (let [{:keys [options arguments errors summary]}
@@ -223,7 +338,10 @@ Run `platform <command> --help` for options.")
                 "ingest-runs" (do (table [:id :source :symbol :interval :status :fetched :loaded :dead_lettered :started_at]
                                   (catalog/runs (:catalog sys) options)) 0)
                 "dlq" (dlq sys arguments options)
-                "backtest" (backtest sys arguments options)))
+                "backtest" (backtest sys arguments options)
+                "sweep" (sweep sys arguments options)
+                "sweeps" (show-sweeps sys arguments options)
+                "lockbox" (lockbox-cmd sys arguments options)))
             (catch clojure.lang.ExceptionInfo e
               (binding [*out* *err*]
                 (println (ex-message e))
