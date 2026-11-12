@@ -13,6 +13,8 @@
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
             [assetman.platform.source :as source]
+            [assetman.platform.universes :as universes]
+            [clojure.set]
             [clojure.string :as str]
             [hiccup2.core :as h]
             [jsonista.core :as json])
@@ -121,10 +123,19 @@
     (-> (format "%.8f" (double v)) (str/replace #"0+$" "") (str/replace #"\.$" ""))
     (str v)))
 
-(defn- param-field [strategy {:keys [name type default choices]} values]
-  (let [field (str "p." strategy "." name)
+(defn- common-param-names
+  "Params every strategy accepts (portfolio/execution settings), shown once."
+  [strategies]
+  (if (< (count strategies) 2)
+    #{}
+    (apply clojure.set/intersection (map #(set (map :name (:params %))) strategies))))
+
+(defn- field-name [scope name] (if (= :common scope) (str "c." name) (str "p." scope "." name)))
+
+(defn- param-field [scope {:keys [name type default choices doc min max]} values]
+  (let [field (field-name scope name)
         v (get values field)
-        id (str "f-" strategy "-" name)]
+        id (str "f-" (if (= :common scope) "common" scope) "-" name)]
     [:label.field {:for id}
      [:span.label name]
      (cond
@@ -138,8 +149,9 @@
        :else
        [:input {:type (if (#{"integer" "number"} type) "number" "text")
                 :step (case type "integer" "1" "number" "any" nil)
+                :min min :max max
                 :id id :name field :value v :placeholder (default-label default)}])
-     [:span.hint type ", default " (default-label default)]]))
+     [:span.hint (if (seq doc) doc type) (when-not (seq choices) (str " · default " (default-label default)))]]))
 
 (defn- source-options [sys selected]
   (for [[id src] (sort-by key (:sources sys))]
@@ -154,6 +166,9 @@
 
 (defn- new-page [sys values error]
   (let [strategies (backtests/strategies sys)
+        common (common-param-names strategies)
+        common-params (filter (comp common :name) (:params (first strategies)))
+        universes (universes/list-universes sys)
         selected (or (get values "strategy") (:name (first strategies)))]
     (layout {:title "New backtest" :active :new}
             [:h1 "New backtest"]
@@ -167,11 +182,19 @@
                   [:option {:value name :selected (= name selected)} name])]]
               [:label.field.grow {:for "f-symbols"}
                [:span.label "Tickers"]
-               [:input {:type "text" :name "symbols" :id "f-symbols" :required true
+               [:input {:type "text" :name "symbols" :id "f-symbols"
                         :value (get values "symbols") :placeholder "SPY=60, TLT=40, binance:BTCUSDT=10"
                         :autocomplete "off" :spellcheck "false"}]
                [:span.hint "Comma-separated. Optional weights as TICKER=weight (default equal); "
-                "prefix a source to mix feeds, e.g. binance:BTCUSDT"]]]
+                "prefix a source to mix feeds, e.g. binance:BTCUSDT"]]
+              [:label.field {:for "f-universe"}
+               [:span.label "or Universe"]
+               [:select {:name "universe" :id "f-universe"}
+                [:option {:value ""} "—"]
+                (for [{:keys [name tickers]} universes]
+                  [:option {:value name :selected (= name (get values "universe"))}
+                   (str name " (" tickers ")")])]
+               [:span.hint "Point-in-time membership; " [:a {:href "/data#universes"} "manage"]]]]
              [:div.row
               [:fieldset.field.radios
                [:legend.label "Run as"]
@@ -202,11 +225,17 @@
                [:span.label "End"]
                [:input {:type "date" :name "end" :id "f-end" :value (get values "end")}]
                [:span.hint "Exclusive; blank = latest"]]]
-             (for [{:keys [name doc params]} strategies]
+             (for [{:keys [name doc params kind]} strategies]
                [:fieldset.params {:data-strategy name :hidden (not= name selected)}
                 [:legend "Parameters · " name]
-                (when (seq doc) [:p.doc doc])
-                [:div.row (for [p params] (param-field name p values))]])
+                (when (seq doc) [:p.doc doc
+                                 (when (= "allocation" kind)
+                                   [:span.muted " Picks its own weights; ticker weights don't apply."])])
+                [:div.row (for [p params :when (not (common (:name p)))] (param-field name p values))]])
+             (when (seq common-params)
+               [:details.params-common {:open (boolean (some #(str/starts-with? (key %) "c.") (filter (comp not-empty val) values)))}
+                [:summary "Portfolio & execution"]
+                [:div.row (for [p common-params] (param-field :common p values))]])
              [:div.actions
               [:button {:type "submit"} "Run backtest"]
               [:span.hint "Missing market data is downloaded on first use. Identical runs return the stored result."]]])))
@@ -223,9 +252,10 @@
   [sys form]
   (let [strategy (get form "strategy")
         desc (some #(when (= strategy (:name %)) %) (backtests/strategies sys))
+        common (common-param-names (backtests/strategies sys))
         params (into {}
                      (for [{:keys [name type] :as p} (:params desc)
-                           :let [field (str "p." strategy "." name)
+                           :let [field (field-name (if (common name) :common strategy) name)
                                  raw (get form field)]
                            :when (if (= "boolean" type) true (not (str/blank? raw)))]
                        [name (if (= "boolean" type) (= "on" raw) (parse-param p raw))]))
@@ -241,12 +271,20 @@
               :source (get form "source") :interval (get form "interval")
               :start (blank->nil (get form "start")) :end (blank->nil (get form "end"))
               :params params}]
-    (when (empty? entries)
-      (throw (ex-info "enter at least one ticker" {:type :bad-request})))
+    (when (and (empty? entries) (str/blank? (get form "universe")))
+      (throw (ex-info "enter at least one ticker or pick a universe" {:type :bad-request})))
     (when (and (seq weighted) (not= (count weighted) (count entries)))
       (throw (ex-info "give every ticker a weight, or none (equal weights)" {:type :bad-request})))
-    (if (= "separate" (get form "mode"))
+    (cond
+      (not (str/blank? (get form "universe")))
+      (do (when (seq entries)
+            (throw (ex-info "give either tickers or a universe, not both" {:type :bad-request})))
+          [(assoc base :universe (get form "universe") :rebalance (blank->nil (get form "rebalance")))])
+
+      (= "separate" (get form "mode"))
       (for [[sym] (distinct entries)] (assoc base :symbols [sym]))
+
+      :else
       [(assoc base
               :symbols (mapv first entries)
               :weights (when (seq weighted) (into {} weighted))
@@ -270,7 +308,10 @@
 (defn- run-row [{:keys [id status strategy source interval spec metrics requests last_requested_at]}]
   [:tr
    [:td [:a {:href (str "/runs/" id)} (status-badge status)]]
-   [:td.small [:a {:href (str "/runs/" id)} (tickers-label spec)]]
+   [:td.small [:a {:href (str "/runs/" id)}
+               (if-let [u (:universe spec)]
+                 (str "universe " u " (" (count (:symbols spec)) ")")
+                 (tickers-label spec))]]
    [:td strategy]
    [:td.muted (str source " · " interval)]
    [:td.muted (range-label spec)]
@@ -322,16 +363,64 @@
 
 ;; ── run detail ──────────────────────────────────────────────────────────────
 
-(defn- rerun-href [{:keys [strategy symbols source interval start end params weights rebalance]}]
+(defn- rerun-href [common {:keys [strategy symbols universe source interval start end params weights rebalance]}]
   (let [ws (update-keys (or weights {}) #(if (keyword? %) (subs (str %) 1) (str %)))
-        tickers (str/join ", " (for [s symbols]
-                                 (if (equal-weights? ws) s (str s "=" (fmt-compact (* 100 (double (get ws s 0))) 4)))))]
-  (str "/?" (query-string (merge {:strategy strategy :symbols tickers
-                                  :source source :interval interval :rebalance rebalance
-                                  :start (date-part start) :end (date-part end)}
-                                 (into {} (for [[k v] params]
-                                            [(str "p." strategy "." (name k))
-                                             (if (boolean? v) (when v "on") v)])))))))
+        tickers (when-not universe
+                  (str/join ", " (for [s symbols]
+                                   (if (equal-weights? ws) s
+                                       (str s "=" (fmt-compact (* 100 (double (get ws s 0))) 4))))))]
+    (str "/?" (query-string (merge {:strategy strategy :symbols tickers :universe universe
+                                    :source source :interval interval :rebalance rebalance
+                                    :start (date-part start) :end (date-part end)}
+                                   (into {} (for [[k v] params
+                                                  :let [n (name k)]]
+                                              [(field-name (if (common n) :common strategy) n)
+                                               (if (boolean? v) (when v "on") v)])))))))
+
+(defn- check-row
+  "One bias check: status icon + label (never color alone), title, detail."
+  [ok? title & detail]
+  [:li.check {:class (if ok? "ok" "warn")}
+   [:span.check-icon {:aria-hidden "true"} (if ok? "✓" "!")]
+   [:span.sr-only (if ok? "passed: " "warning: ")]
+   [:span [:b title] (when (seq detail) (into [:span.muted " — "] detail))]])
+
+(defn- bias-panel [{:keys [lookahead warmup coverage survivorship]} selection]
+  (let [short (filter :short warmup)
+        early (filter :ends_early coverage)
+        excluded (:excluded_missing_data survivorship)
+        {:keys [trials psr dsr]} selection]
+    [:section.card.bias
+     [:h2 "Bias checks"]
+     [:ul.checks
+      (check-row (:passed lookahead) "No lookahead"
+                 (str "every past decision was unchanged when later bars were removed ("
+                      (count (:checkpoints lookahead)) " checkpoints)"))
+      (if (empty? short)
+        (check-row true "Warmup satisfied" "indicators had their full history before the first bar")
+        (apply check-row false "Warmup short"
+               (interpose ", " (for [{:keys [ticker series available needed]} short]
+                                 (str ticker " " series ": " available " of " needed " bars")))))
+      (if (and (empty? early) (empty? excluded))
+        (check-row true "Full coverage" "every ticker has data through the end of the run")
+        (check-row false "Coverage gaps"
+                   (str/join "; " (concat
+                                   (for [{:keys [ticker last]} early]
+                                     (str ticker " ends " (fmt-ts last) " (sold at its last close)"))
+                                   (when (seq excluded)
+                                     [(str "excluded for missing data: " (str/join ", " excluded))])))))
+      (if (:point_in_time_universe survivorship)
+        (check-row true "Point-in-time universe" "tickers only held while they were members")
+        (check-row false "Hand-picked tickers" (:note survivorship)))
+      (when trials
+        (check-row (and dsr (>= dsr 0.95))
+                   (str trials " variant" (when (> trials 1) "s") " tried on this data")
+                   (str "probability the Sharpe is above zero: " (fmt-pct (some-> psr (* 100)))
+                        "; after deflating for the variants tried: " (fmt-pct (some-> dsr (* 100)))
+                        (cond (nil? dsr) ""
+                              (>= dsr 0.95) " — likely real"
+                              (>= dsr 0.5) " — weak evidence"
+                              :else " — indistinguishable from luck"))))]]))
 
 (defn- tile [label value & [cls sub]]
   [:div.tile
@@ -397,7 +486,7 @@
          [:td.num (fmt-num trades)] [:td.num (fmt-pct win_rate_pct)] [:td.num (fmt-pct exposure_pct)]
          [:td.num.muted (fmt-pct buy_hold_return_pct)]])]]]
    [:p.hint "Contribution is each asset's PnL as a share of starting cash; they add up to the total return. "
-    "With rebalancing, every partial sale counts as a closed trade."]])
+    "Trades are whole positions (entry until fully closed)."]])
 
 (defn- trades-table [trades]
   (let [n (count trades)
@@ -428,21 +517,25 @@
 
 (defn- run-page [sys id]
   (if-let [{:keys [status spec result error requests created_at finished_at duration_ms engine_version
-                   data result_bytes]}
+                   data result_bytes selection]}
            (backtests/get-run sys id {:result? true :max-points 1500})]
-    (let [{:keys [strategy symbols source interval params rebalance]} spec
+    (let [{:keys [strategy symbols source interval params rebalance universe]} spec
+          common (common-param-names (backtests/strategies sys))
+          heading (or (some->> universe (str "Universe ")) (str/join ", " symbols))
           pending? (#{"queued" "running"} status)]
-      (layout {:title (str strategy " · " (str/join ", " symbols)) :active :runs
+      (layout {:title (str strategy " · " heading) :active :runs
                :refresh (when pending? 2)}
               [:div.title-row
-               [:h1 (str/join ", " symbols) " " [:span.muted "· " strategy]]
+               [:h1 heading " " [:span.muted "· " strategy]]
                (status-badge status)]
-              [:p.subtitle (str/join " · " (remove nil? [(when (< 1 (count symbols)) (tickers-label spec))
+              [:p.subtitle (str/join " · " (remove nil? [(when (and (not universe) (< 1 (count symbols)))
+                                                            (tickers-label spec))
+                                                          (when universe (str (count symbols) " tickers"))
                                                           source interval (range-label spec)
                                                           (when rebalance (str "rebalanced " rebalance))
                                                           (params-label params)]))]
               [:div.actions
-               [:a.button.secondary {:href (rerun-href spec)} "Edit & re-run"]
+               [:a.button.secondary {:href (rerun-href common spec)} "Edit & re-run"]
                [:a.button.secondary {:href (str "/api/backtests/" id)} "JSON"]]
               (case status
                 ("queued" "running")
@@ -453,6 +546,7 @@
                 (list
                  (metric-tiles (:metrics result))
                  (execution-note params (:metrics result))
+                 (when (:bias result) (bias-panel (:bias result) selection))
                  [:section.card
                   [:h2 "Equity"]
                   [:div#equity-chart.chart {:aria-label "Portfolio value of the strategy and buy & hold over time"}
@@ -496,7 +590,8 @@
 (defn- data-page [sys {:keys [values results error]}]
   (let [{:keys [catalog]} sys
         series (catalog/all-series catalog)
-        letters (catalog/dead-letters catalog {:limit 50})]
+        letters (catalog/dead-letters catalog {:limit 50})
+        universe-list (universes/list-universes sys)]
     (layout {:title "Data" :active :data}
             [:h1 "Market data"]
             (error-box error)
@@ -526,6 +621,34 @@
                [:span.hint "Blank = source default"]]]
              [:div.actions [:button {:type "submit"} "Ingest"]
               [:span.hint "Incremental: only missing bars are fetched. Large intraday backfills take a while."]]]
+            [:section#universes
+             [:h2 "Universes " [:span.muted (str "(" (count universe-list) ")")]]
+             [:p.hint "Point-in-time ticker sets: a backtest on a universe only holds a ticker while it was "
+              "a member, so names that later dropped out count too (no survivorship bias)."]
+             (when (seq universe-list)
+               [:div.table-wrap
+                [:table
+                 [:thead [:tr [:th "Name"] [:th.num "Tickers"] [:th.num "Current members"] [:th "Description"]
+                          [:th "Updated"] [:th ""]]]
+                 [:tbody (for [{:keys [name tickers current description updated_at]} universe-list]
+                           [:tr [:td [:a {:href (str "/api/universes/" (url-encode name))} name]]
+                            [:td.num tickers] [:td.num current] [:td.small description]
+                            [:td.muted.small (fmt-ts updated_at)]
+                            [:td [:a {:href (str "/?" (query-string {:universe name}))} "Backtest"]]])]]])
+             [:form.card {:method "post" :action "/data/universes"}
+              [:div.row
+               [:label.field {:for "u-name"} [:span.label "Name"]
+                [:input {:type "text" :name "name" :id "u-name" :required true :pattern "[A-Za-z0-9._-]{1,64}"
+                         :value (get values "name") :spellcheck "false"}]]
+               [:label.field.grow {:for "u-desc"} [:span.label "Description"]
+                [:input {:type "text" :name "description" :id "u-desc" :value (get values "description")}]]]
+              [:label.field {:for "u-members"} [:span.label "Members (CSV: symbol,from,to)"]
+               [:textarea {:name "members" :id "u-members" :rows 6 :required true :spellcheck "false"
+                           :placeholder "symbol,from,to\nAAPL,1982-11-30,\nENRNQ,1990-01-01,2001-11-29"}
+                (get values "members")]
+               [:span.hint "Dates are when the ticker joined and left (exclusive); blank to = still a member. "
+                "Saving an existing name replaces it."]]
+              [:div.actions [:button {:type "submit"} "Save universe"]]]]
             [:section
              [:h2 "Stored series " [:span.muted (str "(" (count series) ")")]]
              (if (empty? series)
@@ -586,5 +709,16 @@
    ["/data" {:no-doc true
              :get (fn [_] (html-response 200 (data-page sys {})))}]
    ["/data/ingest" {:no-doc true :post (partial ingest-form sys)}]
+   ["/data/universes" {:no-doc true
+                       :post (fn [{:keys [form-params]}]
+                               (try
+                                 (universes/put! sys {:name (str/trim (str (get form-params "name")))
+                                                      :description (not-empty (get form-params "description"))
+                                                      :members (universes/parse-csv (get form-params "members"))})
+                                 (redirect "/data#universes")
+                                 (catch clojure.lang.ExceptionInfo e
+                                   (if (= :bad-request (:type (ex-data e)))
+                                     (html-response 400 (data-page sys {:values form-params :error (ex-message e)}))
+                                     (throw e)))))}]
    ["/data/dead-letters/retry" {:no-doc true
                                 :post (fn [_] (etl/retry-dead-letters! sys {}) (redirect "/data"))}]])

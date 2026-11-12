@@ -30,7 +30,7 @@
   (let [sys {:engine (stub/stub (stub/new-state)) :sources system/sources}]
     (is (= {:strategy "ma_crossover" :symbols ["SPY"] :source "yahoo" :interval "1d"
             :start "2024-01-01T00:00:00" :end nil :offline false
-            :weights {"SPY" 1.0} :rebalance nil
+            :weights {"SPY" 1.0} :rebalance nil :missing_data "error"
             :params {"fast" 10 "slow" 50 "fees" 0.001 "execution" "next_open"}}
            (bt/normalize sys (assoc req :start "2024-01-01" :params {:fast 10.0}))))
     (testing "explicit defaults and implicit defaults are the same run"

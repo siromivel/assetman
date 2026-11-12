@@ -6,6 +6,7 @@
             [assetman.platform.etl :as etl]
             [assetman.platform.mcp :as mcp]
             [assetman.platform.system :as system]
+            [assetman.platform.universes :as universes]
             [clojure.pprint :as pp]
             [clojure.string :as str]
             [clojure.tools.cli :as cli])
@@ -25,7 +26,9 @@ Commands:
   dlq [list|retry] [ID...]    inspect / replay the dead-letter queue
   strategies                  strategies and their parameters
   backtest STRATEGY SYMBOL... run a backtest; several tickers form one portfolio
-                              (deduplicated; auto-ingests missing data)
+                              (deduplicated; auto-ingests missing data); or --universe NAME
+  universe [list|show|set|delete] [NAME] [FILE.csv]
+                              point-in-time universes (CSV: symbol,from,to)
   backtests [ID]              list past backtests, or show one
 
 Sources: yahoo (1d 1wk 1h), binance (1m 5m 15m 1h 4h 1d 1wk)
@@ -42,6 +45,7 @@ Run `platform <command> --help` for options.")
             [nil "--host HOST" "Bind address" :default "127.0.0.1"]]
    "series" []
    "mcp" []
+   "universe" [["-d" "--description TEXT" "Description (set)"]]
    "strategies" []
    "ingest-runs" [["-n" "--limit N" "How many" :default 20 :parse-fn parse-long]]
    "backtests" [["-n" "--limit N" "How many" :default 20 :parse-fn parse-long]
@@ -61,6 +65,8 @@ Run `platform <command> --help` for options.")
                       :update-fn (fn [m kv] (let [[k v] (str/split kv #"=" 2)]
                                               (assoc m k (or (some-> v parse-double) v))))]
                      [nil "--rebalance PERIOD" "weekly | monthly | quarterly | yearly (default never)"]
+                     ["-u" "--universe NAME" "Point-in-time universe instead of SYMBOLs"]
+                     [nil "--missing-data POLICY" "error (default) | exclude tickers without data"]
                      [nil "--offline" "Use synthetic prices (no data store)"]])})
 
 (defn- table [ks rows]
@@ -106,20 +112,55 @@ Run `platform <command> --help` for options.")
                           (update :exposure_pct #(format "%.1f" (double %)))
                           (update :buy_hold_return_pct #(format "%.2f" (double %))))))))
 
-(defn- backtest [sys [strategy & symbols] {:keys [source interval start end param weight rebalance offline]}]
-  (when-not (and strategy (seq symbols))
+(defn- print-bias [{:keys [bias]} selection]
+  (let [{:keys [lookahead warmup coverage survivorship]} bias]
+    (println)
+    (println (str "lookahead check: " (if (:passed lookahead) "passed" "FAILED")
+                  " (" (count (:checkpoints lookahead)) " checkpoints)"))
+    (doseq [{:keys [ticker series needed available]} (filter :short warmup)]
+      (println (str "warmup short: " ticker " " series " has " available " of " needed " bars before start")))
+    (doseq [{:keys [ticker last]} (filter :ends_early coverage)]
+      (println (str "data ends early: " ticker " (last bar " last "; position closed there)")))
+    (when (seq (:excluded_missing_data survivorship))
+      (println (str "excluded, no data: " (str/join ", " (:excluded_missing_data survivorship)))))
+    (some->> (:note survivorship) (println "survivorship:"))
+    (when-let [{:keys [trials psr dsr]} selection]
+      (println (format "selection: %d variant(s) tried on this data; P(Sharpe>0)=%.2f, deflated=%.2f"
+                       trials (double (or psr 0)) (double (or dsr 0)))))))
+
+(defn- universe-cmd [sys [sub uname file] {:keys [description]}]
+  (case (or sub "list")
+    "list" (do (table [:name :tickers :current :description :updated_at] (universes/list-universes sys)) 0)
+    "show" (if-let [u (universes/get-universe sys uname)]
+             (do (println (:name u) "—" (or (:description u) ""))
+                 (table [:symbol :from :to] (:members u)) 0)
+             (do (println "no universe" uname) 1))
+    "set" (do (when-not (and uname file)
+                (throw (ex-info "usage: universe set NAME FILE.csv [-d DESCRIPTION]" {:usage true})))
+              (let [u (universes/put! sys {:name uname :description description
+                                           :members (universes/parse-csv (slurp file))})]
+                (println (str "universe " (:name u) ": " (count (:members u)) " membership rows"))
+                0))
+    "delete" (if (universes/delete! sys uname) 0 (do (println "no universe" uname) 1))
+    (throw (ex-info (str "unknown universe subcommand " sub) {:usage true}))))
+
+(defn- backtest [sys [strategy & symbols]
+                 {:keys [source interval start end param weight rebalance offline universe missing-data]}]
+  (when-not (and strategy (or (seq symbols) universe))
     (throw (ex-info (str "usage: backtest STRATEGY SYMBOL... [--source yahoo --interval 1d -p fast=10 "
                          "-w SPY=60 -w TLT=40 --rebalance monthly]")
                     {:usage true})))
   (let [run (backtests/submit! sys {:strategy strategy :symbols (vec symbols) :source source
                                     :interval interval :start start :end end
                                     :weights weight :rebalance rebalance
+                                    :universe universe :missing_data missing-data
                                     :params param :offline (boolean offline)}
                                {:wait-ms (* 60 60 1000) :result? true})]
     (println (str "run " (:id run) (when (:cached? run) " (cached)")))
     (if (= "done" (:status run))
       (do (print-stats (get-in run [:result :stats]))
           (print-assets (get-in run [:result :assets]))
+          (print-bias (:result run) (:selection run))
           0)
       (do (println (str "status: " (:status run) " " (:error run))) 1))))
 
@@ -174,6 +215,7 @@ Run `platform <command> --help` for options.")
                 "ingest" (ingest sys arguments options)
                 "serve" (do (api/start! sys (assoc options :join? true)) 0)
                 "mcp" (binding [*out* *err*] (mcp-stdio sys))
+                "universe" (universe-cmd sys arguments options)
                 "series" (do (table [:source :symbol :interval :first_ts :last_ts :rows :updated_at]
                                     (catalog/all-series (:catalog sys))) 0)
                 "strategies" (strategies sys)

@@ -10,10 +10,19 @@
 (def BacktestRequest
   [:map
    [:strategy [:string {:description "Strategy name (see list_strategies)"}]]
-   [:symbols [:vector {:min 1 :max 100
+   [:symbols {:optional true} [:vector {:min 1 :max 100
                        :description (str "Tickers. Several form one portfolio sharing cash. "
-                                         "Prefix with a source to mix feeds, e.g. binance:BTCUSDT")}
+                                         "Prefix with a source to mix feeds, e.g. binance:BTCUSDT. "
+                                         "Give either symbols or universe.")}
               :string]]
+   [:universe {:optional true
+               :description (str "Name of a point-in-time universe (see /api/universes): its tickers, "
+                                 "each only held while it was a member. Avoids survivorship bias.")}
+    :string]
+   [:missing_data {:optional true
+                   :description (str "error (default): fail if a ticker has no data; exclude: drop it "
+                                     "and report it (can bias results)")}
+    [:enum "error" "exclude"]]
    [:source {:optional true} [:string {:description "Data source: yahoo (default) or binance"}]]
    [:interval {:optional true :description "Bar interval (default 1d)"} Interval]
    [:start {:optional true} Date]
@@ -46,3 +55,14 @@
    [:symbol {:optional true} :string]
    [:status {:optional true} [:enum "queued" "running" "done" "failed"]]
    [:limit {:optional true} [:int {:min 1 :max 500}]]])
+
+(def UniverseMember
+  [:map
+   [:symbol :string]
+   [:from {:optional true} Date]
+   [:to {:optional true :description "exclusive; null = still a member"} Date]])
+
+(def UniverseRequest
+  [:map
+   [:description {:optional true} [:maybe :string]]
+   [:members [:vector {:min 1} UniverseMember]]])

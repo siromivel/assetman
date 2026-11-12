@@ -12,6 +12,7 @@
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
             [assetman.platform.schemas :as schemas]
+            [assetman.platform.universes :as universes]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
             [jsonista.core :as json]
@@ -42,7 +43,7 @@ first use; use list_series to see what is stored.")
   [run]
   (-> run
       (dissoc :worker :data)
-      (update :result #(some-> % (select-keys [:metrics :stats :assets])))
+      (update :result #(some-> % (select-keys [:metrics :stats :assets :bias])))
       (cond-> (nil? (:result run)) (dissoc :result))))
 
 (defn- symbols-arg [{:keys [symbol symbols]}]
@@ -62,7 +63,10 @@ first use; use list_series to see what is stored.")
     :title "Run backtest"
     :description (str "Run a strategy over one ticker or a portfolio of tickers (shared cash, optional "
                       "weights and periodic rebalancing) and return headline metrics, the stats table "
-                      "and a per-asset breakdown. Returns the stored result if an identical run "
+                      "a per-asset breakdown, bias checks (lookahead, warmup, coverage, survivorship) and "
+                      "a selection report (deflated Sharpe over every variant tried on this data). "
+                      "Use `universe` for point-in-time membership. "
+                      "Returns the stored result if an identical run "
                       "exists. If the run doesn't finish within wait_seconds, the status is "
                       "queued/running; poll get_backtest with the returned id.")
     :inputSchema (input-schema
@@ -111,6 +115,30 @@ first use; use list_series to see what is stored.")
     :inputSchema (input-schema schemas/RunFilters)
     :annotations {:readOnlyHint true}
     :handler (fn [sys args] {:runs (mapv #(dissoc % :worker :data :spec) (backtests/list-runs sys args))})}
+
+   {:name "list_universes"
+    :title "List universes"
+    :description "Point-in-time universes: named ticker sets with membership dates."
+    :inputSchema {:type "object" :properties {}}
+    :annotations {:readOnlyHint true}
+    :handler (fn [sys _] {:universes (universes/list-universes sys)})}
+
+   {:name "get_universe"
+    :title "Get universe"
+    :description "A universe's members and the dates each was a member."
+    :inputSchema (input-schema [:map [:name :string]])
+    :annotations {:readOnlyHint true}
+    :handler (fn [sys {:keys [name]}]
+               (or (universes/get-universe sys name)
+                   (throw (ex-info (str "no universe " name) {:type :bad-request}))))}
+
+   {:name "set_universe"
+    :title "Create or replace a universe"
+    :description (str "Define a point-in-time universe. Include members that later left (with `to`), "
+                      "or backtests on it will carry survivorship bias.")
+    :inputSchema (input-schema (mu/merge [:map [:name :string]] schemas/UniverseRequest))
+    :annotations {:readOnlyHint false :destructiveHint true :idempotentHint true}
+    :handler (fn [sys args] (universes/put! sys args))}
 
    {:name "list_series"
     :title "List stored data"

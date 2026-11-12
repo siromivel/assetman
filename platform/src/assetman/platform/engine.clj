@@ -4,7 +4,8 @@
   The platform only talks to engines through the `Engine` protocol: plain data in,
   plain data out. The default implementation embeds the Python/vectorbt engine via
   libpython-clj; an out-of-process (HTTP/Arrow) or Go/Rust engine can be swapped in."
-  (:require [clojure.walk :as walk]
+  (:require [clojure.string :as str]
+            [clojure.walk :as walk]
             [libpython-clj2.python :as py]))
 
 (defprotocol Engine
@@ -13,7 +14,11 @@
     :params :offline :data_dir. Returns {:spec :metrics :stats [{:name :value}]
     :equity {:index :values :benchmark} :trades [...]}.")
   (strategies [engine]
-    "[{:name :doc :params [{:name :type :default}]}]")
+    "[{:name :kind :doc :params [{:name :type :default :doc? :min? :max? :choices?}]}]")
+  (plan [engine spec]
+    "The exact bars a run of `spec` reads: {:series [{:alias :ticker :source :symbol
+    :interval :first :last :bars :warmup_needed :warmup_available :missing}]}.
+    Throws ex-info {:type :engine-error} for invalid specs.")
   (code-version [engine]
     "Opaque string that changes whenever results could change for the same inputs."))
 
@@ -25,13 +30,31 @@
   (delay (py/initialize! :python-executable (python-executable))
          (py/import-module "assetman.api")))
 
+(defn python-error
+  "Turn a libpython-clj exception (message = Python traceback) into ex-info
+  {:type :engine-error :python-type \"ValueError\" ...} with the exception's own
+  message, keeping the traceback under :traceback."
+  [^Throwable e]
+  (let [tb (or (ex-message e) "")
+        last-line (or (last (remove str/blank? (str/split-lines tb))) (str (class e)))
+        [_ ptype msg] (re-matches #"(?s)([A-Za-z_][\w.]*(?:Error|Exception|Warning)):\s*(.*)" last-line)]
+    (ex-info (or msg last-line)
+             {:type :engine-error
+              :python-type (some-> ptype (str/split #"\.") last)
+              :traceback tb}
+             e)))
+
 (defn- call [f & args]
-  (walk/keywordize-keys (py/->jvm (apply py/call-attr @init f (map py/->python args)))))
+  (try
+    (walk/keywordize-keys (py/->jvm (apply py/call-attr @init f (map py/->python args))))
+    (catch clojure.lang.ExceptionInfo e (throw e))
+    (catch Exception e (throw (python-error e)))))
 
 (defrecord PythonEngine []
   Engine
   (run-backtest [_ spec] (call "run_backtest" (walk/stringify-keys spec)))
   (strategies [_] (call "describe_strategies"))
+  (plan [_ spec] (call "plan" (walk/stringify-keys spec)))
   (code-version [_] (call "code_version")))
 
 (def default-engine (->PythonEngine))
