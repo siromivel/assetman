@@ -204,7 +204,11 @@
       (let [r (ingest/ingest-now! sys (assoc series :trigger "backtest"))]
         (when (and (= "failed" (:status r)) (not= "exclude" missing_data))
           (throw (bad-request (str "could not ingest " source "/" interval "/" symbol
-                                   "; see dead letters (or set missing_data=exclude)")
+                                   (when-let [e (:error r)] (str ": " e))
+                                   (if (:unknown-symbol? r)
+                                     ". Check the ticker and source"
+                                     "; see dead letters")
+                                   " (or set missing_data=exclude)")
                               {:ingest r})))))
     (boolean (seq todo))))
 

@@ -7,7 +7,9 @@
 
   Anything that fails is dead-lettered with enough payload to replay it:
   fetch failures keep the window request, parse/validate failures keep the raw
-  record. `retry-dead-letters!` replays them with the current code."
+  record. `retry-dead-letters!` replays them with the current code. The exception
+  is a feed saying the symbol doesn't exist (:unknown-symbol?): no replay can fix
+  that, so the ingest stops and fails with the feed's message instead."
   (:require [assetman.platform.bars :as bars]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.source :as source]
@@ -93,9 +95,11 @@
   "Fetch + transform one window. Never throws; failures come back in :dead."
   [src req opts]
   (let [fetched (try {:payload (with-retry #(source/fetch src req) opts)}
-                     (catch Exception e {:dead [(letter :fetch req e {})]}))]
+                     (catch Exception e {:dead [(letter :fetch req e {})]
+                                         :unknown-symbol (when (:unknown-symbol? (ex-data e)) e)}))]
     (if (:dead fetched)
-      {:fetched 0 :bars [] :dead (:dead fetched) :fetch-failed? true}
+      {:fetched 0 :bars [] :dead (:dead fetched) :fetch-failed? true
+       :unknown-symbol (:unknown-symbol fetched)}
       (assoc (transform src req (:payload fetched)) :market (market-of src req (:payload fetched))))))
 
 ;; ── planning ────────────────────────────────────────────────────────────────
@@ -143,30 +147,42 @@
          windows (mapcat #(source/windows src %) reqs)
          flush! (fn [acc] (update acc :loaded + (store/write-bars! data-dir series (:pending acc))))
          acc (reduce (fn [acc w]
-                       (let [r (process-window src w retry-opts)
-                             acc (-> acc
-                                     (update :windows inc)
-                                     (update :fetch-failures + (if (:fetch-failed? r) 1 0))
-                                     (update :fetched + (:fetched r))
-                                     (update :pending into (:bars r))
-                                     (update :dead into (:dead r))
-                                     ;; the latest payload's hours win (sessions do change)
-                                     (cond-> (:market r) (assoc :market (:market r))))]
-                         (if (>= (count (:pending acc)) flush-threshold)
-                           (assoc (flush! acc) :pending [])
-                           acc)))
+                       (let [r (process-window src w retry-opts)]
+                         (if-let [e (:unknown-symbol r)]
+                           ;; every other window would fail the same way: stop, no letters
+                           (reduced (-> acc (update :windows inc) (update :fetch-failures inc)
+                                        (assoc :unknown-symbol e)))
+                           (let [acc (-> acc
+                                         (update :windows inc)
+                                         (update :fetch-failures + (if (:fetch-failed? r) 1 0))
+                                         (update :fetched + (:fetched r))
+                                         (update :pending into (:bars r))
+                                         (update :dead into (:dead r))
+                                         ;; the latest payload's hours win (sessions do change)
+                                         (cond-> (:market r) (assoc :market (:market r))))]
+                             (if (>= (count (:pending acc)) flush-threshold)
+                               (assoc (flush! acc) :pending [])
+                               acc)))))
                      {:windows 0 :fetch-failures 0 :fetched 0 :loaded 0 :pending [] :dead []}
                      windows)
          acc (try (flush! acc)
                   (catch Exception e
                     (assoc acc :dead (conj (:dead acc) (letter :load (first reqs) e {})) :load-error e)))
          status (cond
+                  (:unknown-symbol acc) "failed"
                   (and (pos? (:windows acc)) (= (:windows acc) (:fetch-failures acc))) "failed"
                   (:load-error acc) "failed"
                   (seq (:dead acc)) "partial"
                   :else "ok")
-         summary {:run-id run-id :status status :windows (:windows acc)
-                  :fetched (:fetched acc) :loaded (:loaded acc) :dead-lettered (count (:dead acc))}]
+         error (cond
+                 (:unknown-symbol acc) (ex-message (:unknown-symbol acc))
+                 (:load-error acc) (ex-message (:load-error acc))
+                 (= "failed" status) (some :error (:dead acc)))
+         summary (cond-> {:run-id run-id :status status :windows (:windows acc)
+                          :fetched (:fetched acc) :loaded (:loaded acc)
+                          :dead-lettered (count (:dead acc))}
+                   error (assoc :error error)
+                   (:unknown-symbol acc) (assoc :unknown-symbol? true))]
      (catalog/add-dead-letters! catalog run-id series (:dead acc))
      (refresh-series! sys series)
      (when (:market acc) (catalog/set-series-market! catalog series (:market acc)))
@@ -174,7 +190,7 @@
                               {:started-at started-at :status status
                                ;; fetched up to now (not a backfill that stops earlier)
                                :current? (or (nil? (:end req)) (not (.isBefore ^Instant (:end req) started-at)))})
-     (catalog/finish-run! catalog run-id (assoc summary :error (some-> (:load-error acc) ex-message)))
+     (catalog/finish-run! catalog run-id summary)
      (merge series summary))))
 
 (defn- replay-letter!

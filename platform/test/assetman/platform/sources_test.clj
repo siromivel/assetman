@@ -1,5 +1,6 @@
 (ns assetman.platform.sources-test
   (:require [assetman.platform.bars :as bars]
+            [assetman.platform.http :as http]
             [assetman.platform.source :as source]
             [assetman.platform.sources.binance :as binance]
             [assetman.platform.sources.yahoo :as yahoo]
@@ -54,6 +55,31 @@
                nil
                (catch clojure.lang.ExceptionInfo e e))]
     (is (false? (:retryable? (ex-data e))))))
+
+(deftest http-errors-carry-the-feeds-message
+  (let [e (http/http-error 400 "https://x/klines" "{\"code\":-1121,\"msg\":\"Invalid symbol.\"}")]
+    (is (= "HTTP 400 from https://x/klines: Invalid symbol." (ex-message e)))
+    (is (= {"code" -1121 "msg" "Invalid symbol."} (:json (ex-data e))))
+    (is (false? (:retryable? (ex-data e)))))
+  (is (= "HTTP 502 from https://x" (ex-message (http/http-error 502 "https://x" "<html>bad gateway</html>"))))
+  (is (:retryable? (ex-data (http/http-error 429 "https://x" "")))))
+
+(deftest unknown-symbols-are-recognized
+  (testing "binance: HTTP 400 code -1121"
+    (let [e (binance/fetch-error "EEM" (http/http-error 400 "u" "{\"code\":-1121,\"msg\":\"Invalid symbol.\"}"))]
+      (is (= "Binance has no symbol EEM (Invalid symbol.)" (ex-message e)))
+      (is (:unknown-symbol? (ex-data e))))
+    (let [other (http/http-error 400 "u" "{\"code\":-1100,\"msg\":\"Illegal characters\"}")]
+      (is (identical? other (binance/fetch-error "EEM" other)) "other 400s are left alone")))
+  (testing "yahoo: HTTP 404 Not Found"
+    (let [body (json/write-value-as-string
+                {"chart" {"result" nil "error" {"code" "Not Found"
+                                                "description" "No data found, symbol may be delisted"}}})
+          e (yahoo/fetch-error "NOPE" (http/http-error 404 "u" body))]
+      (is (= "Yahoo has no symbol NOPE (No data found, symbol may be delisted)" (ex-message e)))
+      (is (:unknown-symbol? (ex-data e))))
+    (let [down (http/http-error 503 "u" "")]
+      (is (identical? down (yahoo/fetch-error "SPY" down))))))
 
 (deftest binance-serializer
   (let [src (binance/->Binance)

@@ -1,6 +1,7 @@
 (ns assetman.platform.backtests-test
   (:require [assetman.platform.backtests :as bt]
             [assetman.platform.catalog :as catalog]
+            [assetman.platform.source :as source]
             [assetman.platform.store :as store]
             [assetman.platform.stub-engine :as stub]
             [assetman.platform.system :as system]
@@ -150,3 +151,21 @@
   (let [sys (sys-with-data (stub/new-state))]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no yahoo/1d bars for SPY"
                           (bt/submit! sys (assoc req :start "2030-01-01") wait)))))
+
+(deftest unknown-symbols-fail-the-backtest-clearly
+  (let [src (reify source/Source
+              (source-id [_] "x") (supported-intervals [_] #{"1d"})
+              (default-start [_ _] (java.time.Instant/parse "2024-01-01T00:00:00Z"))
+              (windows [_ req] [req])
+              (fetch [_ {:keys [symbol]}]
+                (throw (ex-info (str "X has no symbol " symbol " (Invalid symbol.)")
+                                {:unknown-symbol? true :retryable? false})))
+              (records [_ _ p] p) (record->bar [_ _ r] r))
+        sys (system/open {:data-dir (temp-dir) :engine (stub/stub (stub/new-state)) :sources {"x" src}})
+        e (try (bt/identify sys {:strategy "ma_crossover" :symbols ["EEM"] :source "x"}) nil
+               (catch clojure.lang.ExceptionInfo e e))]
+    (is (= :bad-request (:type (ex-data e))))
+    (is (= (str "could not ingest x/1d/EEM: X has no symbol EEM (Invalid symbol.). "
+                "Check the ticker and source (or set missing_data=exclude)")
+           (ex-message e)))
+    (is (empty? (catalog/dead-letters (:catalog sys) {})))))
