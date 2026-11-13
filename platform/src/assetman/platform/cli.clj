@@ -31,7 +31,9 @@ Commands:
   refresh [now|status|on|off|delay N|pause|resume] [SOURCE/INTERVAL/SYMBOL]
                               bring stale series up to date (now: once, e.g. from cron; --all)
   ingest-runs                 recent ingest runs
-  dlq [list|retry] [ID...]    inspect / replay the dead-letter queue
+  dlq [list|retry|discard] [ID...]
+                              inspect / replay / discard dead letters (filter with
+                              --source/--symbol/--interval; discard needs ids or a filter)
   strategies                  strategies and their parameters
   backtest STRATEGY SYMBOL... run a backtest; several tickers form one portfolio
                               (deduplicated; auto-ingests missing data); or --universe NAME
@@ -69,8 +71,10 @@ Run `platform <command> --help` for options.")
    "backtests" [["-n" "--limit N" "How many" :default 20 :parse-fn parse-long]
                 [nil "--strategy NAME" "Filter by strategy"]
                 [nil "--symbol SYMBOL" "Filter by symbol"]]
-   "dlq" [[nil "--all" "Include resolved letters"]
-          ["-s" "--source SOURCE" "Filter by source"]]
+   "dlq" [[nil "--all" "list: include resolved and discarded letters"]
+          ["-s" "--source SOURCE" "Filter by source"]
+          [nil "--symbol SYMBOL" "Filter by symbol"]
+          ["-i" "--interval INTERVAL" "Filter by interval"]]
    "lockbox" [[nil "--force" "set: accept that finished runs already read this data"]
               [nil "--note TEXT" "set: why this date"]]
    "sweeps" [["-n" "--limit N" "How many" :default 20 :parse-fn parse-long]]
@@ -115,14 +119,16 @@ Run `platform <command> --help` for options.")
     (table [:id :source :symbol :interval :status :fetched :loaded :dead_lettered :error] results)
     (if (some #(= "failed" (:status %)) results) 1 0)))
 
-(defn- dlq [sys [sub & ids] {:keys [all source]}]
-  (let [filters {:ids (seq (map parse-long ids)) :all? all :source source}]
+(defn- dlq [sys [sub & ids] {:keys [all source symbol interval]}]
+  (let [filters {:ids (seq (map parse-long ids)) :all? all :source source
+                 :symbol (etl/canonical-symbol symbol) :interval interval}]
     (case (or sub "list")
       "list" (do (table [:id :source :symbol :interval :stage :attempts :resolved_at :error]
                         (map #(update % :error (fn [e] (some-> e (subs 0 (min 80 (count e))))))
                              (catalog/dead-letters (:catalog sys) filters)))
                  0)
       "retry" (do (println (etl/retry-dead-letters! sys filters)) 0)
+      "discard" (do (println (etl/discard-dead-letters! sys filters)) 0)
       (throw (ex-info (str "unknown dlq subcommand " sub) {:usage true})))))
 
 (defn- print-stats [stats]

@@ -1,7 +1,7 @@
 (ns assetman.platform.mcp-test
   (:require [assetman.platform.api :as api]
             [assetman.platform.mcp :as mcp]
-            [assetman.platform.test-util :refer [seeded-system]]
+            [assetman.platform.test-util :refer [add-dead-letters! seeded-system]]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [jsonista.core :as json]
@@ -98,3 +98,10 @@
     (is (nil? (:equity r)) "equity only on request")
     (is (= 4 (count (get-in (call-tool sys "get_walk_forward" {:id (:id r) :equity_points 100})
                             [:structuredContent :equity :values]))))))
+
+(deftest dead-letter-tools
+  (let [sys (seeded-system)
+        _ (add-dead-letters! sys {:source "binance" :symbol "EEM" :interval "1d"} 2)]
+    (is (true? (:isError (call-tool sys "discard_dead_letters" {}))) "needs ids or a filter")
+    (is (= {:discarded 2} (:structuredContent (call-tool sys "discard_dead_letters" {:symbol "EEM"}))))
+    (is (empty? (get-in (call-tool sys "list_dead_letters" {}) [:structuredContent :dead_letters])))))

@@ -32,3 +32,14 @@
                             :open 1.0 :high 1.0 :low 1.0 :close 1.0 :adj-close nil :volume 1.0}))
       (catalog/upsert-series! (:catalog sys) series (store/series-stats (:data-dir sys) series)))
     sys)))
+
+(defn add-dead-letters!
+  "Record `n` fetch-stage dead letters for `series` under a new ingest run; returns their ids."
+  [{:keys [catalog]} series n]
+  (let [run-id (catalog/start-run! catalog series)
+        before (or (catalog/last-dead-letter-id catalog) 0)]
+    (catalog/add-dead-letters! catalog run-id series
+                               (repeat n {:stage :fetch :error "ExceptionInfo: HTTP 400"
+                                          :payload {:request {:start "2024-01-01T00:00:00Z"
+                                                              :end "2024-01-02T00:00:00Z"}}}))
+    (vec (range (inc before) (inc (catalog/last-dead-letter-id catalog))))))

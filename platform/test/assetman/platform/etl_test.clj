@@ -4,7 +4,7 @@
             [assetman.platform.etl :as etl]
             [assetman.platform.source :as source]
             [assetman.platform.store :as store]
-            [assetman.platform.test-util :refer [temp-system]]
+            [assetman.platform.test-util :refer [add-dead-letters! temp-system]]
             [clojure.test :refer [deftest is testing]])
   (:import (java.time Duration Instant)))
 
@@ -138,6 +138,32 @@
     (is (= "failed" (:status run)))
     (is (= "ExceptionInfo: 503" (:error run)))
     (is (= 1 (:dead-lettered run)) "transient failures are still dead-lettered")))
+
+(deftest discarding-dead-letters
+  (let [sys (temp-system)
+        c (:catalog sys)
+        eem-4h (add-dead-letters! sys {:source "binance" :symbol "EEM" :interval "4h"} 3)
+        eem-1d (add-dead-letters! sys {:source "binance" :symbol "EEM" :interval "1d"} 2)
+        [spy] (add-dead-letters! sys {:source "yahoo" :symbol "SPY" :interval "1d"} 1)
+        open-ids #(set (map :id (catalog/dead-letters c {})))]
+    (testing "a filter or ids are required"
+      (doseq [f [{} {:source nil :symbol ""} {:ids []} {:all? true}]]
+        (is (= :bad-request (:type (ex-data (try (etl/discard-dead-letters! sys f) nil
+                                                 (catch clojure.lang.ExceptionInfo e e)))))
+            (pr-str f)))
+      (is (= 6 (count (open-ids)))))
+    (testing "by series; the symbol is canonicalized like everywhere else"
+      (is (= {:discarded 3} (etl/discard-dead-letters! sys {:source "binance" :symbol " eem " :interval "4h"})))
+      (is (= (set (conj eem-1d spy)) (open-ids))))
+    (testing "by id; already-discarded letters aren't counted again"
+      (is (= {:discarded 1} (etl/discard-dead-letters! sys {:ids [(first eem-1d) (first eem-4h)]})))
+      (is (= #{(second eem-1d) spy} (open-ids))))
+    (testing "discarded letters are kept on record (all?) but never replayed"
+      (is (= 6 (count (catalog/dead-letters c {:all? true}))))
+      (is (= 4 (count (filter :discarded_at (catalog/dead-letters c {:all? true})))))
+      (is (= {:resolved 0 :failed 0}
+             (etl/retry-dead-letters! (assoc sys :sources {}) {:source "binance" :interval "4h"} no-wait))
+          "no open letters match, so nothing is replayed (an unknown source would throw)"))))
 
 (deftest rejects-unsupported-interval
   (let [sys (temp-system)]
