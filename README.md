@@ -265,7 +265,9 @@ Source (per feed)                 etl.clj                              data/
   holdout, so research runs keep their ids and cached results.
 - **Dead-letter queue:** fetch failures (after retries) store the request. Parse and
   validation failures store the raw record. `dlq retry` replays them through the
-  current code, so you can fix a serializer and then replay.
+  current code, so you can fix a serializer and then replay. A retry drains every
+  matching letter in one go. Letters that fail again keep their place for the next
+  retry.
 
 ## Backtest registry
 

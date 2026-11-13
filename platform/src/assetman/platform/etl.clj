@@ -177,37 +177,50 @@
      (catalog/finish-run! catalog run-id (assoc summary :error (some-> (:load-error acc) ex-message)))
      (merge series summary))))
 
+(defn- replay-letter!
+  "Replay one dead letter; returns :resolved or :failed."
+  [{:keys [data-dir catalog] :as sys} retry-opts {:keys [id stage payload] :as dl}]
+  (let [req (json->req (assoc (get payload "request")
+                              "source" (:source dl) "symbol" (:symbol dl) "interval" (:interval dl)))
+        src (get-source sys (:source req) (:interval req))
+        series (series-key req)
+        result (case stage
+                 "fetch" (process-window src req retry-opts)
+                 "load" (process-window src req retry-opts)
+                 ("parse" "validate")
+                 (if (contains? payload "record")
+                   (let [{:keys [bar dead]} (serialize src req (get payload "record"))]
+                     {:bars (if bar [bar] []) :dead (if dead [dead] [])})
+                   (transform src req (get payload "payload"))))
+        ;; the letter is fixed if the step it failed at now succeeds; record-level
+        ;; failures discovered while replaying a whole window become new letters.
+        own-failure (case stage
+                      ("fetch" "load") (when (:fetch-failed? result) (first (:dead result)))
+                      (when (and (empty? (:bars result)) (seq (:dead result))) (first (:dead result))))]
+    (if own-failure
+      (do (catalog/attempt-failed! catalog id (:error own-failure))
+          :failed)
+      (do (store/write-bars! data-dir series (:bars result))
+          (catalog/add-dead-letters! catalog (:run_id dl) series (:dead result))
+          (catalog/resolve! catalog id)
+          (refresh-series! sys series)
+          :resolved))))
+
 (defn retry-dead-letters!
-  "Replay unresolved dead letters with the current source code.
-  filters: see catalog/dead-letters. Returns {:resolved n :failed n}."
+  "Replay every unresolved dead letter matching `filters` (see catalog/dead-letters;
+  :limit is ignored) with the current source code, a page at a time until the queue
+  is drained. Letters that fail again are skipped by an id cursor, and letters
+  created by this replay (records rejected while re-fetching a window) wait for
+  the next retry. retry-opts: fetch retry policy, plus :page-size (default 100).
+  Returns {:resolved n :failed n}."
   ([sys filters] (retry-dead-letters! sys filters {}))
-  ([{:keys [data-dir catalog] :as sys} filters retry-opts]
-   (reduce
-    (fn [acc {:keys [id stage payload] :as dl}]
-      (let [req (json->req (assoc (get payload "request")
-                                  "source" (:source dl) "symbol" (:symbol dl) "interval" (:interval dl)))
-            src (get-source sys (:source req) (:interval req))
-            series (series-key req)
-            result (case stage
-                     "fetch" (process-window src req retry-opts)
-                     "load" (process-window src req retry-opts)
-                     ("parse" "validate")
-                     (if (contains? payload "record")
-                       (let [{:keys [bar dead]} (serialize src req (get payload "record"))]
-                         {:bars (if bar [bar] []) :dead (if dead [dead] [])})
-                       (transform src req (get payload "payload"))))
-            ;; the letter is fixed if the step it failed at now succeeds; record-level
-            ;; failures discovered while replaying a whole window become new letters.
-            own-failure (case stage
-                          ("fetch" "load") (when (:fetch-failed? result) (first (:dead result)))
-                          (when (and (empty? (:bars result)) (seq (:dead result))) (first (:dead result))))]
-        (if own-failure
-          (do (catalog/attempt-failed! catalog id (:error own-failure))
-              (update acc :failed inc))
-          (do (store/write-bars! data-dir series (:bars result))
-              (catalog/add-dead-letters! catalog (:run_id dl) series (:dead result))
-              (catalog/resolve! catalog id)
-              (refresh-series! sys series)
-              (update acc :resolved inc)))))
-    {:resolved 0 :failed 0}
-    (catalog/dead-letters catalog filters))))
+  ([{:keys [catalog] :as sys} filters {:keys [page-size] :or {page-size 100} :as retry-opts}]
+   (let [filters (-> filters (dissoc :limit) (assoc :max-id (catalog/last-dead-letter-id catalog)
+                                                    :limit page-size))
+         retry-opts (dissoc retry-opts :page-size)]
+     (loop [after-id nil acc {:resolved 0 :failed 0}]
+       (let [page (catalog/dead-letters catalog (cond-> filters after-id (assoc :after-id after-id)))
+             acc (reduce #(update %1 (replay-letter! sys retry-opts %2) inc) acc page)]
+         (if (< (count page) page-size)
+           acc
+           (recur (:id (peek page)) acc)))))))
