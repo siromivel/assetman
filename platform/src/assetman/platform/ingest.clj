@@ -39,10 +39,11 @@
 (defn enqueue!
   "Queue an ingest of one series (req as for etl/ingest!; :trigger labels the run:
   manual, backtest, refresh). Validates the source/interval first (throws
-  :bad-request). Returns {:run-id :future :shared?}."
+  :bad-request). The symbol is canonicalized (etl/canonical-symbol). Returns {:run-id :future :shared?}."
   [{:keys [catalog ^ExecutorService ingest-executor] :as sys} {:keys [source interval trigger] :as req}]
   (etl/get-source sys source interval)
-  (let [k (request-key (:data-dir sys) req)
+  (let [req (update req :symbol etl/canonical-symbol)
+        k (request-key (:data-dir sys) req)
         created (volatile! false)
         job (.computeIfAbsent ^ConcurrentHashMap in-flight k
                               (fn [_]

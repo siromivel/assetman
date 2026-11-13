@@ -11,7 +11,8 @@
   (:require [assetman.platform.bars :as bars]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.source :as source]
-            [assetman.platform.store :as store])
+            [assetman.platform.store :as store]
+            [clojure.string :as str])
   (:import (java.time Instant)))
 
 (def ^:private flush-threshold 50000)
@@ -32,8 +33,15 @@
             (recur (inc i)))))))
 
 (defn- req->json [req] (-> req (update :start str) (update :end str)))
+
+(defn canonical-symbol
+  "Trimmed, upper-cased ticker: how series are keyed and backtests name them
+  (Binance also rejects lower-case symbols)."
+  [s]
+  (some-> s str/trim str/upper-case))
+
 (defn- json->req [m]
-  {:source (get m "source") :symbol (get m "symbol") :interval (get m "interval")
+  {:source (get m "source") :symbol (canonical-symbol (get m "symbol")) :interval (get m "interval")
    :start (Instant/parse (get m "start")) :end (Instant/parse (get m "end"))})
 
 (defn- letter [stage req e extra]
