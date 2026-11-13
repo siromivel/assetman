@@ -10,7 +10,17 @@
              {:name "fees" :type "number" :default 0.001}
              {:name "execution" :type "string" :default "next_open" :choices ["next_open" "close"]}]}
    {:name "rotation" :kind "allocation" :doc "stub allocation strategy"
-    :params [{:name "top_n" :type "integer" :default 2 :min 1}]}])
+    :params [{:name "top_n" :type "integer" :default 2 :min 1}]}
+   {:name "gated" :kind "signal" :doc "stub: x only matters when use_x is on"
+    :params [{:name "use_x" :type "boolean" :default false}
+             {:name "x" :type "integer" :default 5}]}])
+
+(defn- stub-canonical
+  "Like a strategy's canonical_params: `gated` ignores x unless use_x is on."
+  [{:keys [strategy params]}]
+  (if (and (= strategy "gated") (not (get params "use_x")) (not= 5 (get params "x")))
+    {:x 5}
+    {}))
 
 (defn stub-plan
   "Like the engine's plan: one base series per ticker, from the requested start."
@@ -22,7 +32,8 @@
                   {:alias "base" :ticker t :source (if b a source) :symbol (or b a) :interval interval
                    :first (or start "1900-01-01T00:00:00")
                    :last (some-> end java.time.LocalDateTime/parse (.minusSeconds 1) str)
-                   :missing false}))})
+                   :missing false}))
+   :canonical_params (stub-canonical spec)})
 
 (defn stub
   "state atom keys: :calls (vector of specs), :version, :fail? , :latch (promise to block on)"

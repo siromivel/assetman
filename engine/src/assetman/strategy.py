@@ -169,6 +169,13 @@ class Configurable:
     def params(self) -> dict[str, Any]:
         return {k: getattr(self, k) for k in declared_params(type(self))}
 
+    def canonical_params(self) -> dict[str, Any]:
+        """`params` as they affect results: equivalent settings written one way, and
+        params that have no effect given the others reset to their defaults. Run
+        identity uses this, so requests that can only produce the same result share
+        a run. Override when some params make others irrelevant."""
+        return self.params
+
 
 def register(registry: dict[str, type], cls: type, what: str) -> None:
     """Add `cls` under `cls.name` (defaulting to its snake_cased class name);

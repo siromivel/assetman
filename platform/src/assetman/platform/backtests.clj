@@ -280,22 +280,33 @@
         (assoc spec :end (or end limit))))))
 
 (defn identify
-  "Normalized spec + data fingerprint + engine version -> {:id :spec :data :engine-version}.
+  "Normalized spec + data fingerprint + engine version -> {:id :spec :data :engine-version
+  :requested-params :canonicalized}.
   Asks the engine which bars the run reads (warmup, extra intervals), ingests any
   series never stored, then fingerprints those exact ranges. Research runs are
   clipped to before the lockbox; `holdout?` evaluates on it instead.
   `walk-forward?` marks a walk-forward test run (not a variant: its params were
-  chosen on earlier data)."
+  chosen on earlier data).
+  The engine's plan also names params to rewrite before hashing (equivalent
+  settings, or ones with no effect given the others, e.g. settings of an indicator
+  the strategy isn't using), so requests that can only give the same result share
+  a run. `:requested-params` keeps the params as asked; `:canonicalized` names the
+  ones the engine rewrote."
   ([sys request] (identify sys request {}))
   ([{:keys [engine] :as sys} request {:keys [holdout? walk-forward?]}]
   (let [spec (cond-> (apply-lockbox sys (normalize sys request) holdout?)
                walk-forward? (assoc :walk_forward true))
         plan* #(engine-call (fn [] (engine/plan engine spec)))
         plan (let [p (plan*)] (if (and (not (:offline spec)) (ensure-series! sys spec p)) (plan*) p))
+        canon (update-keys (:canonical_params plan) name)
+        requested (:params spec)
+        spec (cond-> spec (seq canon) (update :params merge canon))
         data (data-fingerprint sys spec plan)
         version (engine/code-version engine)]
     {:id (content-id {:spec spec :data data :engine version})
-     :spec spec :data data :engine-version version})))
+     :spec spec :data data :engine-version version
+     :requested-params requested
+     :canonicalized (set (keys canon))})))
 
 ;; ── result blobs ────────────────────────────────────────────────────────────
 

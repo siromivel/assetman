@@ -8,7 +8,9 @@ leak out.
   describe_strategies() -> [{name, kind, doc,
                              params: [{name, type, default, doc?, min?, max?, choices?}]}]
   code_version()        -> str   hash of engine + user strategy source and key library versions
-  plan(spec)            -> {series: [...]}  the exact bars a run will read (for identity/ingest)
+  plan(spec)            -> {series: [...], canonical_params: {...}}  the exact bars a run
+                           will read (for identity/ingest), and params to rewrite before
+                           hashing it (see `canonical_changes`)
   run_backtest(spec)    -> {spec, metrics, stats, equity, assets, trades, bias}
 
 spec keys:
@@ -241,7 +243,18 @@ def plan(spec: dict[str, Any]) -> dict[str, Any]:
     still-forming bars excluded). The platform fingerprints these ranges for run
     identity and ingests any series marked missing."""
     strat, _ = make_strategy(spec["strategy"], spec.get("params"))
-    return {"series": [p.to_json() for p in _plan(spec, strat)]}
+    return {
+        "series": [p.to_json() for p in _plan(spec, strat)],
+        "canonical_params": canonical_changes(strat),
+    }
+
+
+def canonical_changes(strat: Strategy) -> dict[str, Any]:
+    """The strategy params whose canonical value differs from the requested one
+    (see `Strategy.canonical_params`): the platform applies these before hashing a
+    run's identity. Empty for strategies without equivalent settings."""
+    given = strat.params
+    return {k: v for k, v in strat.canonical_params().items() if v != given[k]}
 
 
 # ── data ────────────────────────────────────────────────────────────────────
@@ -406,7 +419,7 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
         stats["Benchmark Return [%]"] = bench_return
     rets = pf.returns()
 
-    params = strat.params | pp
+    params = strat.canonical_params() | pp
     return _to_jsonable(
         {
             "spec": spec
