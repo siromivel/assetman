@@ -121,12 +121,16 @@ class Param:
 
 
 def declared_params(cls: type) -> dict[str, Param]:
-    """Params declared on `cls` and its bases, base-class params first."""
+    """Params declared on `cls` and its bases, base-class params first, then any
+    `dynamic_params()` (params generated at lookup time, e.g. from a registry)."""
     out: dict[str, Param] = {}
     for klass in reversed(cls.__mro__):
         for k, v in vars(klass).items():
             if isinstance(v, Param):
                 out[k] = v
+    dynamic = getattr(cls, "dynamic_params", None)
+    if dynamic is not None:
+        out |= dynamic()
     return out
 
 
@@ -134,26 +138,12 @@ def _snake(name: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 
 
-class Strategy:
-    """Base class; subclasses register themselves by `name`."""
+class Configurable:
+    """Typed params from `Param` declarations: `__init__(**values)` coerces and
+    bounds them, rejects unknown names, then runs `validate()`. Shared by
+    strategies and indicators."""
 
-    registry: ClassVar[dict[str, type[Strategy]]] = {}
     name: ClassVar[str] = ""
-    kind: ClassVar[str] = "signal"
-
-    def __init_subclass__(cls, abstract: bool = False, **kwargs):
-        super().__init_subclass__(**kwargs)
-        if abstract:
-            return
-        if not cls.__dict__.get("name"):
-            cls.name = _snake(cls.__name__)
-        if cls.kind not in KINDS:
-            raise TypeError(f"{cls.__name__}.kind must be one of {KINDS}")
-        if cls.name in Strategy.registry and Strategy.registry[cls.name] is not cls:
-            existing = Strategy.registry[cls.name]
-            if (existing.__module__, existing.__qualname__) != (cls.__module__, cls.__qualname__):
-                raise TypeError(f"strategy name {cls.name!r} is already registered")
-        Strategy.registry[cls.name] = cls
 
     def __init__(self, **values: Any):
         params = declared_params(type(self))
@@ -166,10 +156,47 @@ class Strategy:
             self.__dict__[k] = p.coerce(values[k]) if k in values else p.default
         self.validate()
 
-    # ── to override ─────────────────────────────────────────────────────────
-
     def validate(self) -> None:
         """Cross-parameter checks; raise ValueError."""
+
+    @classmethod
+    def dynamic_params(cls) -> dict[str, Param]:
+        """Params not declared in the class body, resolved when looked up. Their
+        `name` must be set; values are read like any other param (`self.<name>`)."""
+        return {}
+
+    @property
+    def params(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in declared_params(type(self))}
+
+
+def register(registry: dict[str, type], cls: type, what: str) -> None:
+    """Add `cls` under `cls.name` (defaulting to its snake_cased class name);
+    re-registering the same class (e.g. a reloaded module) is fine."""
+    if not cls.__dict__.get("name"):
+        cls.name = _snake(cls.__name__)
+    if cls.name in registry and registry[cls.name] is not cls:
+        existing = registry[cls.name]
+        if (existing.__module__, existing.__qualname__) != (cls.__module__, cls.__qualname__):
+            raise TypeError(f"{what} name {cls.name!r} is already registered")
+    registry[cls.name] = cls
+
+
+class Strategy(Configurable):
+    """Base class; subclasses register themselves by `name`."""
+
+    registry: ClassVar[dict[str, type[Strategy]]] = {}
+    kind: ClassVar[str] = "signal"
+
+    def __init_subclass__(cls, abstract: bool = False, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if abstract:
+            return
+        if cls.kind not in KINDS:
+            raise TypeError(f"{cls.__name__}.kind must be one of {KINDS}")
+        register(Strategy.registry, cls, "strategy")
+
+    # ── to override ─────────────────────────────────────────────────────────
 
     def warmup(self) -> int | Mapping[str, int]:
         """Bars of history needed before the first decision: an int for the base
@@ -184,10 +211,6 @@ class Strategy:
         raise NotImplementedError
 
     # ── helpers ─────────────────────────────────────────────────────────────
-
-    @property
-    def params(self) -> dict[str, Any]:
-        return {k: getattr(self, k) for k in declared_params(type(self))}
 
     def warmup_bars(self) -> dict[str, int]:
         w = self.warmup()
