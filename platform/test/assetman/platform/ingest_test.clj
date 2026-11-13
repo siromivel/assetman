@@ -49,6 +49,10 @@
       (let [[r] (ingest/submit! sys {:source "fake" :interval "1d" :symbols ["QQQ"] :end "2024-02-01"}
                                 {:wait-ms 20000})]
         (is (= ["QQQ" "ok"] [(:symbol r) (:status r)]))))
+    (testing "symbols are trimmed and upper-cased, so ' qqq ' shares QQQ's series"
+      (let [[r] (ingest/submit! sys {:source "fake" :interval "1d" :symbols [" qqq "] :end "2024-02-01"}
+                                {:wait-ms 20000})]
+        (is (= ["QQQ" "ok"] [(:symbol r) (:status r)]))))
     (is (bad-request? #(ingest/enqueue! sys (assoc spy :source "nope"))))
     (is (bad-request? #(ingest/enqueue! sys (assoc spy :interval "1h"))))))
 
