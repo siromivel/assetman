@@ -267,12 +267,13 @@
                        (ok (refresh/set-paused! sys b paused)))}}]
 
     ["/dead-letters"
-     {:get {:summary "Dead-letter queue (unresolved unless all=true)"
+     {:get {:summary "Dead-letter queue (open unless all=true, which adds resolved and discarded)"
             :tags #{"data"}
             :parameters {:query [:map
                                  [:all {:optional true} :boolean]
                                  [:source {:optional true} :string]
                                  [:symbol {:optional true} :string]
+                                 [:interval {:optional true} :string]
                                  [:limit {:optional true} [:int {:min 1 :max 1000}]]]}
             :handler (fn [{{{:keys [all] :as q} :query} :parameters}]
                        (ok (catalog/dead-letters catalog (assoc q :all? all))))}}]
@@ -282,7 +283,16 @@
              :tags #{"data"}
              :parameters {:body [:map [:ids {:optional true} [:vector :int]]
                                  [:source {:optional true} :string]]}
-             :handler (fn [{{b :body} :parameters}] (ok (etl/retry-dead-letters! sys b)))}}]]
+             :handler (fn [{{b :body} :parameters}] (ok (etl/retry-dead-letters! sys b)))}}]
+
+    ["/dead-letters/discard"
+     {:post {:summary "Discard dead letters no replay will fix (e.g. a symbol the feed doesn't list); needs ids or a filter"
+             :tags #{"data"}
+             :parameters {:body [:map [:ids {:optional true} [:vector :int]]
+                                 [:source {:optional true} :string]
+                                 [:symbol {:optional true} :string]
+                                 [:interval {:optional true} :string]]}
+             :handler (fn [{{b :body} :parameters}] (ok (etl/discard-dead-letters! sys b)))}}]]
 
    ["/mcp" {:no-doc true
             :post {:handler (mcp/http-handler sys)}

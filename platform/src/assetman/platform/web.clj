@@ -1266,11 +1266,20 @@
                 [:div.table-wrap
                  [:table
                   [:thead [:tr [:th.num "Id"] [:th "Series"] [:th "Stage"] [:th.num "Attempts"]
-                           [:th "Created"] [:th "Error"]]]
-                  [:tbody (for [{:keys [id source symbol interval stage attempts created_at error]} letters]
+                           [:th "Created"] [:th "Error"] [:th ""] [:th ""]]]
+                  [:tbody (for [{:keys [id source symbol interval stage attempts created_at error] :as l} letters]
                             [:tr [:td.num id] [:td (str source "/" interval "/" symbol)] [:td stage]
                              [:td.num attempts] [:td.small (fmt-ts created_at)]
-                             [:td.small (truncate error 160)]])]]]))])))
+                             [:td.small (truncate error 160)]
+                             [:td [:form.inline {:method "post" :action "/data/dead-letters/discard"}
+                                   [:input {:type "hidden" :name "id" :value id}]
+                                   [:button.link {:type "submit" :title "Discard this letter"} "Discard"]]]
+                             [:td [:form.inline {:method "post" :action "/data/dead-letters/discard"}
+                                   (series-key-params l)
+                                   [:button.link {:type "submit"
+                                                  :title (str "Discard every open letter for " source "/"
+                                                              interval "/" symbol)}
+                                    "Discard series"]]]])]]]))])))
 
 (defn- ingest-form [sys {:keys [form-params]}]
   (try
@@ -1359,4 +1368,14 @@
                                      (html-response 400 (data-page sys {:values form-params :error (ex-message e)}))
                                      (throw e)))))}]
    ["/data/dead-letters/retry" {:no-doc true
-                                :post (fn [_] (etl/retry-dead-letters! sys {}) (redirect "/data"))}]])
+                                :post (fn [_] (etl/retry-dead-letters! sys {}) (redirect "/data"))}]
+   ["/data/dead-letters/discard" {:no-doc true
+                                  :post (fn [{:keys [form-params]}]
+                                          (let [id (some-> (get form-params "id") parse-long)]
+                                            (etl/discard-dead-letters!
+                                             sys (if id
+                                                   {:ids [id]}
+                                                   {:source (get form-params "source")
+                                                    :symbol (get form-params "symbol")
+                                                    :interval (get form-params "interval")}))
+                                            (redirect "/data")))}]])

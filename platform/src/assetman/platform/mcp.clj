@@ -275,7 +275,20 @@ candidates.")
                                 [:ids {:optional true} [:vector :int]]
                                 [:source {:optional true} :string]])
     :annotations {:readOnlyHint false :destructiveHint false :openWorldHint true}
-    :handler (fn [sys args] (etl/retry-dead-letters! sys args))}])
+    :handler (fn [sys args] (etl/retry-dead-letters! sys args))}
+
+   {:name "discard_dead_letters"
+    :title "Discard dead letters"
+    :description (str "Discard dead letters that no replay will fix, e.g. every letter for a symbol "
+                      "the feed doesn't list. They stay on record but are no longer listed or retried. "
+                      "Give ids or at least one of source/symbol/interval.")
+    :inputSchema (input-schema [:map
+                                [:ids {:optional true} [:vector :int]]
+                                [:source {:optional true} :string]
+                                [:symbol {:optional true} :string]
+                                [:interval {:optional true} :string]])
+    :annotations {:readOnlyHint false :destructiveHint true :idempotentHint true :openWorldHint false}
+    :handler (fn [sys args] (etl/discard-dead-letters! sys args))}])
 
 (def ^:private tools-by-name (delay (into {} (map (juxt :name identity)) (tools))))
 

@@ -1,6 +1,6 @@
 (ns assetman.platform.web-test
   (:require [assetman.platform.api :as api]
-            [assetman.platform.test-util :refer [seeded-system]]
+            [assetman.platform.test-util :refer [add-dead-letters! seeded-system]]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [ring.mock.request :as mock]))
@@ -142,3 +142,17 @@
     (is (= 400 (:status (submit app {"strategy" "ma_crossover" "symbols" "SPY" "grid" "fast=5,10"
                                      "train" "1y" "test" "5d"}))))
     (is (= 404 (:status (app (mock/request :get "/walk-forwards/nope")))))))
+
+(deftest dead-letters-can-be-discarded-from-the-data-page
+  (let [sys (seeded-system)
+        app (api/handler sys)
+        [a] (add-dead-letters! sys {:source "binance" :symbol "EEM" :interval "4h"} 3)
+        _ (add-dead-letters! sys {:source "yahoo" :symbol "SPY" :interval "1d"} 1)
+        page #(body (app (mock/request :get "/data")))]
+    (is (str/includes? (page) "(4 unresolved)"))
+    (is (str/includes? (page) "Discard series"))
+    (is (= 303 (:status (post app "/data/dead-letters/discard" {"id" (str a)}))))
+    (is (str/includes? (page) "(3 unresolved)"))
+    (is (= 303 (:status (post app "/data/dead-letters/discard"
+                              {"source" "binance" "symbol" "EEM" "interval" "4h"}))))
+    (is (str/includes? (page) "(1 unresolved)"))))

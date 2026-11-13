@@ -1,6 +1,6 @@
 (ns assetman.platform.api-test
   (:require [assetman.platform.api :as api]
-            [assetman.platform.test-util :refer [seeded-system]]
+            [assetman.platform.test-util :refer [add-dead-letters! seeded-system]]
             [clojure.test :refer [deftest is testing]]
             [jsonista.core :as json]
             [ring.mock.request :as mock]))
@@ -115,3 +115,14 @@
     (is (= 400 (:status (call app (mock/json-body (mock/request :post "/api/walk-forwards")
                                                   {:strategy "ma_crossover" :symbols ["SPY"] :grid {:fast [5]}
                                                    :train "soon" :test "5d"})))))))
+
+(deftest discard-dead-letters
+  (let [sys (seeded-system)
+        app (api/handler sys)
+        _ (add-dead-letters! sys {:source "binance" :symbol "EEM" :interval "1d"} 2)
+        [spy] (add-dead-letters! sys {:source "yahoo" :symbol "SPY" :interval "1d"} 1)
+        discard #(call app (mock/json-body (mock/request :post "/api/dead-letters/discard") %))]
+    (is (= 400 (:status (discard {}))) "needs ids or a filter")
+    (is (= {:discarded 2} (:json (discard {:source "binance" :symbol "EEM"}))))
+    (is (= [spy] (map :id (:json (call app (mock/request :get "/api/dead-letters"))))))
+    (is (= 3 (count (:json (call app (mock/request :get "/api/dead-letters?all=true"))))))))

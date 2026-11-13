@@ -84,7 +84,9 @@
    ["series" "last_attempt_at" "ALTER TABLE series ADD COLUMN last_attempt_at TEXT"]
    ["series" "last_status" "ALTER TABLE series ADD COLUMN last_status TEXT"]
    ["series" "failures" "ALTER TABLE series ADD COLUMN failures INTEGER NOT NULL DEFAULT 0"]
-   ["series" "refreshed_at" "ALTER TABLE series ADD COLUMN refreshed_at TEXT"]])
+   ["series" "refreshed_at" "ALTER TABLE series ADD COLUMN refreshed_at TEXT"]
+   ;; set by discard!: a letter nobody will replay (e.g. a symbol the feed doesn't list)
+   ["dead_letters" "discarded_at" "ALTER TABLE dead_letters ADD COLUMN discarded_at TEXT"]])
 
 (defn- migrate! [ds]
   (doseq [[table ms] (group-by first migrations)
@@ -175,22 +177,42 @@
                            run-id source symbol interval (name stage) error
                            (json/write-value-as-string payload) (now)])))))
 
+(defn- letter-clauses
+  "WHERE clauses [sql & args] for dead-letter filters (see dead-letters)."
+  [{:keys [ids source symbol interval stage all? after-id max-id]}]
+  (cond-> []
+    (not all?) (conj ["resolved_at IS NULL AND discarded_at IS NULL"])
+    after-id (conj ["id > ?" after-id])
+    max-id (conj ["id <= ?" max-id])
+    (seq ids) (conj (into [(str "id IN (" (str/join "," (repeat (count ids) "?")) ")")] ids))
+    source (conj ["source = ?" source])
+    symbol (conj ["symbol = ?" symbol])
+    interval (conj ["interval = ?" interval])
+    stage (conj ["stage = ?" (name stage)])))
+
+(defn- where [clauses]
+  (when (seq clauses) (str " WHERE " (str/join " AND " (map first clauses)))))
+
 (defn dead-letters
-  "Unresolved letters by default, oldest first. Filters: :ids :source :symbol
-  :stage :all? :limit, and :after-id / :max-id (id > after, id <= max) for paging."
-  [ds {:keys [ids source symbol stage all? limit after-id max-id] :or {limit 100}}]
-  (let [clauses (cond-> []
-                  (not all?) (conj ["resolved_at IS NULL"])
-                  after-id (conj ["id > ?" after-id])
-                  max-id (conj ["id <= ?" max-id])
-                  (seq ids) (conj (into [(str "id IN (" (str/join "," (repeat (count ids) "?")) ")")] ids))
-                  source (conj ["source = ?" source])
-                  symbol (conj ["symbol = ?" symbol])
-                  stage (conj ["stage = ?" (name stage)]))
-        where (when (seq clauses) (str " WHERE " (str/join " AND " (map first clauses))))]
-    (->> (jdbc/execute! ds (into [(str "SELECT * FROM dead_letters" where " ORDER BY id LIMIT ?")]
+  "Open letters (neither resolved nor discarded) by default, oldest first. Filters:
+  :ids :source :symbol :interval :stage :all? (include resolved and discarded)
+  :limit, and :after-id / :max-id (id > after, id <= max) for paging."
+  [ds {:keys [limit] :or {limit 100} :as filters}]
+  (let [clauses (letter-clauses filters)]
+    (->> (jdbc/execute! ds (into [(str "SELECT * FROM dead_letters" (where clauses) " ORDER BY id LIMIT ?")]
                                  (concat (mapcat rest clauses) [limit])) opts)
          (mapv #(update % :payload json/read-value)))))
+
+(defn discard!
+  "Mark the open letters matching `filters` (as for dead-letters, minus :all?) as
+  discarded: kept for the record, but no longer listed or replayed. Returns how
+  many were discarded."
+  [ds filters]
+  (let [clauses (letter-clauses (dissoc filters :all? :limit))]
+    (or (:next.jdbc/update-count
+         (jdbc/execute-one! ds (into [(str "UPDATE dead_letters SET discarded_at=?" (where clauses))]
+                                     (cons (now) (mapcat rest clauses)))))
+        0)))
 
 (defn last-dead-letter-id
   "Highest dead-letter id so far (nil when there are none)."

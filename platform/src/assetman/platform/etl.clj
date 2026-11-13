@@ -240,3 +240,17 @@
          (if (< (count page) page-size)
            acc
            (recur (:id (peek page)) acc)))))))
+
+(defn discard-dead-letters!
+  "Discard the open letters matching `filters` (:ids :source :symbol :interval), for
+  failures no replay will fix, such as a symbol the feed doesn't list. They stay in
+  the catalog (catalog/dead-letters with :all?) but are no longer listed or
+  replayed. At least one filter is required, so nothing discards the whole queue by
+  accident. Returns {:discarded n}."
+  [{:keys [catalog]} filters]
+  (let [filters (select-keys filters [:ids :source :symbol :interval])
+        filters (cond-> filters (:symbol filters) (update :symbol canonical-symbol))]
+    (when-not (some seq (vals filters))
+      (throw (ex-info "say which letters to discard: ids, or a source/symbol/interval"
+                      {:type :bad-request})))
+    {:discarded (catalog/discard! catalog filters)}))
