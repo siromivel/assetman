@@ -52,6 +52,31 @@
     (is (= [(:id sw)] (map :id (sweeps/list-sweeps sys {}))))
     (is (= 6 (count (bt/list-runs sys {}))))))
 
+(deftest params-without-effect-share-a-run
+  (let [state (stub/new-state)
+        sys (seeded-system state)
+        gated {:strategy "gated" :symbols ["SPY"]}]
+    (testing "identity: x doesn't matter while use_x is off"
+      (let [a (bt/identify sys (assoc gated :params {:x 1}))
+            b (bt/identify sys (assoc gated :params {:x 2}))
+            on (bt/identify sys (assoc gated :params {:x 1 :use_x true}))]
+        (is (= (:id a) (:id b)))
+        (is (= 5 (get-in a [:spec :params "x"])) "the run's spec carries the canonical value")
+        (is (= 1 (get-in a [:requested-params "x"])))
+        (is (= #{"x"} (:canonicalized a)))
+        (is (not= (:id a) (:id on)))
+        (is (= #{} (:canonicalized on)))))
+    (testing "a sweep over a moot param runs once; the other cells are skipped"
+      (let [sw (sweeps/submit! sys (assoc gated :grid {:use_x [false true] :x [1 2]}) {:wait-ms 10000})
+            cells (:cells sw)]
+        (is (= [{:use_x false :x 1} {:use_x false :x 2} {:use_x true :x 1} {:use_x true :x 2}]
+               (map :params cells))
+            "cells show the values as requested")
+        (is (= {"done" 3 "skipped" 1} (:counts sw)))
+        (is (= "same backtest as use_x=false x=1: x has no effect with these settings"
+               (:error (second cells))))
+        (is (= 3 (get-in sw [:best :selection :trials])) "the moot cell isn't an extra trial")))))
+
 (deftest sweep-validation
   (let [sys (seeded-system)]
     (is (bad-request? #(sweeps/submit! sys (assoc req :grid {}) {})))

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pandas as pd
 
 from assetman.indicator import indicators, prefixed_params
@@ -42,8 +44,25 @@ class DivergenceStrategy(Strategy):
     @classmethod
     def dynamic_params(cls) -> dict[str, Param]:
         out: dict[str, Param] = {}
+        own = {k for k, v in vars(cls).items() if isinstance(v, Param)}
         for name, ind in indicators().items():
-            out |= prefixed_params(name, ind)
+            for k, p in prefixed_params(name, ind).items():
+                if k in out or k in own:
+                    raise TypeError(
+                        f"indicator {name!r} param {k!r} clashes with another divergence param"
+                    )
+                out[k] = p
+        return out
+
+    def canonical_params(self) -> dict[str, Any]:
+        """Indicator order doesn't matter, and settings of unlisted indicators have
+        no effect: sort the list and reset those settings to their defaults."""
+        out = self.params
+        names = self.selected()
+        out["indicators"] = ",".join(sorted(names))
+        for name, ind in indicators().items():
+            if name not in names:
+                out |= {k: p.default for k, p in prefixed_params(name, ind).items()}
         return out
 
     def selected(self) -> list[str]:

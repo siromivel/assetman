@@ -136,18 +136,34 @@
                                   {:combo c :skipped (ex-message e) :data (ex-data e)}
                                   (throw e)))))
                        cs)
-        jobs (keep :job attempts)
-        _ (when (empty? jobs)
+        _ (when (empty? (keep :job attempts))
             (let [{:keys [combo skipped data]} (first attempts)]
               (throw (bad-request (str "every cell was rejected, e.g. " (cell-label combo) ": " skipped) data))))
         swept (mapv :param grid)
+        ;; values as normalized (10.0 → 10 for an integer param), as requested
+        shown (fn [job] (into (array-map) (for [p swept] [p (get-in job [:requested-params p])])))
+        ;; cells that resolve to a run an earlier cell already has (e.g. a swept param
+        ;; with no effect given the others) are skipped: one run, one trial
+        attempts (first
+                  (reduce (fn [[acc seen] {:keys [job] :as a}]
+                            (if-let [first-job (and job (seen (:id job)))]
+                              (let [moot (filter (:canonicalized job) swept)]
+                                [(conj acc {:combo (shown job)
+                                            :skipped (str "same backtest as " (cell-label (shown first-job))
+                                                          (when (seq moot)
+                                                            (str ": " (str/join ", " moot)
+                                                                 " has no effect with these settings")))})
+                                 seen])
+                              [(conj acc a) (cond-> seen job (assoc (:id job) job))]))
+                          [[] {}]
+                          attempts))
+        jobs (keep :job attempts)
         cells (mapv (fn [{:keys [job combo skipped]}]
                       (if job
-                        {:params (into (array-map) (for [p swept] [p (get-in job [:spec :params p])]))
-                         :run (:id job)}
+                        {:params (shown job) :run (:id job)}
                         {:params (into (array-map) (for [p swept] [p (get combo p)])) :skipped skipped}))
                     attempts)
-        ;; values as normalized (10.0 → 10 for an integer param), in grid order
+        ;; values in grid order
         grid (mapv (fn [p] {:param p :values (vec (distinct (map #(get-in % [:params p]) cells)))}) swept)
         spec (-> (:spec (first jobs)) (update :params #(apply dissoc % swept)))
         id (backtests/content-id {:cells cells})]

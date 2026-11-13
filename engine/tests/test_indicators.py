@@ -300,3 +300,57 @@ def test_strategies_can_use_divergence_directly():
         check_lookahead(s, d, evaluate(s, d))
     finally:
         Strategy.registry.pop("test_only_rsi_obv_divergence")
+
+
+# ── run identity: equivalent settings canonicalize ──────────────────────────
+
+
+def test_unlisted_indicator_settings_are_canonicalized_away():
+    s = DivergenceStrategy(indicators="rsi, obv", rsi_window=10, macd_fast=8, cci_window=30)
+    canon = s.canonical_params()
+    assert canon["indicators"] == "obv,rsi"
+    assert canon["rsi_window"] == 10, "a listed indicator's settings are kept"
+    assert canon["macd_fast"] == 12 and canon["cci_window"] == 20, "unlisted ones reset"
+    assert api.canonical_changes(s) == {"indicators": "obv,rsi", "macd_fast": 12, "cci_window": 20}
+    same = DivergenceStrategy(indicators="obv,rsi", rsi_window=10)
+    assert same.canonical_params() == canon
+
+
+def test_plan_reports_canonical_changes_and_runs_use_them():
+    spec = {
+        "strategy": "divergence",
+        "symbols": ["A"],
+        "offline": True,
+        "start": "2021-06-01",
+        "params": {"indicators": "rsi,mom", "enter_min": 1, "exit_min": 1, "cmf_window": 7},
+    }
+    assert api.plan(spec)["canonical_params"] == {"indicators": "mom,rsi", "cmf_window": 20}
+    r = api.run_backtest(spec)
+    assert r["spec"]["params"]["cmf_window"] == 20
+    assert r["spec"]["params"]["indicators"] == "mom,rsi"
+
+
+def test_strategies_without_equivalent_settings_report_no_changes():
+    for name in api.list_strategies():
+        if name != "divergence":
+            assert (
+                api.plan({"strategy": name, "symbols": ["A"], "offline": True})["canonical_params"]
+                == {}
+            ), name
+
+
+def test_indicator_param_names_must_not_clash():
+    class TestOnlyMin(Indicator):
+        """Clashes: min + gap -> min_gap."""
+
+        name = "min"
+        gap = Param(1)
+
+        def compute(self, data):
+            return data.close
+
+    try:
+        with pytest.raises(TypeError, match="clashes"):
+            DivergenceStrategy.describe()
+    finally:
+        Indicator.registry.pop("min")
