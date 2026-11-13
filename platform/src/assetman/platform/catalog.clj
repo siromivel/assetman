@@ -176,10 +176,13 @@
                            (json/write-value-as-string payload) (now)])))))
 
 (defn dead-letters
-  "Unresolved letters by default. Filters: :ids :source :symbol :stage :all? :limit."
-  [ds {:keys [ids source symbol stage all? limit] :or {limit 100}}]
+  "Unresolved letters by default, oldest first. Filters: :ids :source :symbol
+  :stage :all? :limit, and :after-id / :max-id (id > after, id <= max) for paging."
+  [ds {:keys [ids source symbol stage all? limit after-id max-id] :or {limit 100}}]
   (let [clauses (cond-> []
                   (not all?) (conj ["resolved_at IS NULL"])
+                  after-id (conj ["id > ?" after-id])
+                  max-id (conj ["id <= ?" max-id])
                   (seq ids) (conj (into [(str "id IN (" (str/join "," (repeat (count ids) "?")) ")")] ids))
                   source (conj ["source = ?" source])
                   symbol (conj ["symbol = ?" symbol])
@@ -188,6 +191,11 @@
     (->> (jdbc/execute! ds (into [(str "SELECT * FROM dead_letters" where " ORDER BY id LIMIT ?")]
                                  (concat (mapcat rest clauses) [limit])) opts)
          (mapv #(update % :payload json/read-value)))))
+
+(defn last-dead-letter-id
+  "Highest dead-letter id so far (nil when there are none)."
+  [ds]
+  (:max_id (jdbc/execute-one! ds ["SELECT MAX(id) AS max_id FROM dead_letters"] opts)))
 
 (defn attempt-failed! [ds id error]
   (jdbc/execute! ds ["UPDATE dead_letters SET attempts=attempts+1, last_attempt_at=?, error=? WHERE id=?"

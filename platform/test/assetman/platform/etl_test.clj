@@ -62,10 +62,17 @@
       (is (= 9 (:loaded run)))           ; 15 days - 5 (down window) - 1 (bad record)
       (is (= #{"fetch" "parse"} (set (map :stage (catalog/dead-letters (:catalog sys) {})))))
       (is (= 4 @(:calls @state)) "retryable fetch was retried once"))
+    (testing "dead letters page by id"
+      (let [c (:catalog sys)
+            [a b] (map :id (catalog/dead-letters c {}))]
+        (is (= b (catalog/last-dead-letter-id c)))
+        (is (= [b] (map :id (catalog/dead-letters c {:after-id a}))))
+        (is (= [a] (map :id (catalog/dead-letters c {:max-id a}))))))
     (testing "catalog tracks coverage"
       (is (= 9 (:rows (catalog/series (:catalog sys) series)))))
-    (testing "replay while still broken → attempts recorded, nothing resolved"
-      (is (= {:resolved 0 :failed 2} (etl/retry-dead-letters! sys {} no-wait)))
+    (testing "replay while still broken → attempts recorded, nothing resolved; paging
+              past letters that fail again terminates with each tried exactly once"
+      (is (= {:resolved 0 :failed 2} (etl/retry-dead-letters! sys {} (assoc no-wait :page-size 1))))
       (is (every? #(= 1 (:attempts %)) (catalog/dead-letters (:catalog sys) {}))))
     (testing "after the feed recovers and the serializer is fixed, replay resolves everything"
       (swap! state assoc :down-windows #{} :bad-day nil)
@@ -82,7 +89,8 @@
                       (source/record->bar (fake-source state) req
                                           (assoc rec "close" (if (= "oops" close) (double day) close)))))
             sys (assoc sys :sources {"fake" fixed})]
-        (is (= {:resolved 2 :failed 0} (etl/retry-dead-letters! sys {} no-wait)))
+        (is (= {:resolved 2 :failed 0} (etl/retry-dead-letters! sys {:limit 1} (assoc no-wait :page-size 1)))
+            "drains the whole queue across pages; a caller's :limit doesn't cap it")
         (is (empty? (catalog/dead-letters (:catalog sys) {})))
         (is (= 15 (count (store/read-bars (:data-dir sys) series))))
         (is (= 15 (:rows (catalog/series (:catalog sys) series))))))))
