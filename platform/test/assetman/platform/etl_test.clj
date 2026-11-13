@@ -108,6 +108,37 @@
     (is (= "failed" (:status run)))
     (is (= 1 @calls))))
 
+(deftest unknown-symbol-stops-without-dead-letters
+  (let [calls (atom 0)
+        src (reify source/Source
+              (source-id [_] "x") (supported-intervals [_] #{"1d"}) (default-start [_ _] t0)
+              (windows [_ req] (source/time-windows req (.multipliedBy day 5)))
+              (fetch [_ _]
+                (swap! calls inc)
+                (throw (ex-info "X has no symbol NOPE (Invalid symbol.)"
+                                {:unknown-symbol? true :retryable? false})))
+              (records [_ _ p] p) (record->bar [_ _ r] r))
+        sys (temp-system {"x" src})
+        run (etl/ingest! sys {:source "x" :symbol "NOPE" :interval "1d"
+                              :end (.plus t0 (.multipliedBy day 30))} no-wait)]
+    (is (= "failed" (:status run)))
+    (is (:unknown-symbol? run))
+    (is (= 1 @calls) "stops at the first of six windows")
+    (is (= "X has no symbol NOPE (Invalid symbol.)" (:error run)))
+    (is (zero? (:dead-lettered run)))
+    (is (empty? (catalog/dead-letters (:catalog sys) {})))
+    (is (= "X has no symbol NOPE (Invalid symbol.)"
+           (:error (catalog/ingest-run (:catalog sys) (:run-id run))))
+        "the run row carries the feed's message")))
+
+(deftest failed-runs-report-their-first-error
+  (let [state (atom {:down-windows #{t0} :calls (atom 0)})
+        sys (temp-system {"fake" (fake-source state)})
+        run (etl/ingest! sys {:source "fake" :symbol "F" :interval "1d" :end (.plus t0 day)} no-wait)]
+    (is (= "failed" (:status run)))
+    (is (= "ExceptionInfo: 503" (:error run)))
+    (is (= 1 (:dead-lettered run)) "transient failures are still dead-lettered")))
+
 (deftest rejects-unsupported-interval
   (let [sys (temp-system)]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"does not support interval"

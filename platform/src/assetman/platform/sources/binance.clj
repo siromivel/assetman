@@ -10,6 +10,17 @@
   {"1m" "1m" "5m" "5m" "15m" "15m" "1h" "1h" "4h" "4h" "1d" "1d" "1wk" "1w"})
 (def ^:private page-size 1000)
 
+(defn fetch-error
+  "Binance's error for an unknown symbol (HTTP 400, code -1121) as an
+  :unknown-symbol? error; any other error unchanged."
+  [symbol e]
+  (let [{:keys [status json]} (ex-data e)]
+    (if (and (= 400 status) (= -1121 (get json "code")))
+      (ex-info (str "Binance has no symbol " symbol " (" (get json "msg" "Invalid symbol.") ")")
+               (assoc (ex-data e) :unknown-symbol? true :retryable? false)
+               e)
+      e)))
+
 (defrecord Binance []
   source/MarketHours
   (market [_ _ _] {:tz "UTC" :always_open true})
@@ -23,11 +34,13 @@
   (windows [_ {:keys [interval] :as req}]
     (source/time-windows req (.multipliedBy (bars/duration interval) page-size)))
   (fetch [_ {:keys [symbol interval ^Instant start ^Instant end]}]
-    (http/get-json url {"symbol" symbol
-                        "interval" (api-interval interval)
-                        "startTime" (.toEpochMilli start)
-                        "endTime" (dec (.toEpochMilli end))
-                        "limit" page-size}))
+    (try
+      (http/get-json url {"symbol" symbol
+                          "interval" (api-interval interval)
+                          "startTime" (.toEpochMilli start)
+                          "endTime" (dec (.toEpochMilli end))
+                          "limit" page-size})
+      (catch clojure.lang.ExceptionInfo e (throw (fetch-error symbol e)))))
   (records [_ _req payload]
     (if (sequential? payload)
       payload

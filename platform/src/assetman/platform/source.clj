@@ -16,7 +16,9 @@
   (fetch [src req]
     "Perform one API call for a window and return the decoded payload. Throw ex-info on
     failure; set {:retryable? true} for transient errors (429/5xx). Non-ex-info
-    exceptions (I/O, timeouts) are treated as retryable.")
+    exceptions (I/O, timeouts) are treated as retryable. When the feed says the
+    symbol doesn't exist, set {:unknown-symbol? true} (and say so in the message):
+    the ingest stops there instead of dead-lettering every window.")
   (records [src req payload]
     "Split a payload into raw records. Records must be plain JSON data (string keys,
     vectors, numbers, strings) because they are stored verbatim in the DLQ.")

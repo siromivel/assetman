@@ -33,6 +33,18 @@
                     {:retryable? false :error err})))
   payload)
 
+(defn fetch-error
+  "Yahoo's 404 for an unknown (or delisted) symbol as an :unknown-symbol? error
+  carrying its description; any other error unchanged."
+  [symbol e]
+  (let [{:keys [status json]} (ex-data e)
+        err (get-in json ["chart" "error"])]
+    (if (and (= 404 status) (= "Not Found" (get err "code")))
+      (ex-info (str "Yahoo has no symbol " symbol " (" (get err "description" "Not Found") ")")
+               (assoc (ex-data e) :unknown-symbol? true :retryable? false)
+               e)
+      e)))
+
 (def ^:private suffix-markets
   "Regular sessions by ticker suffix, used until a fetch reports the exchange's own."
   {".T" {:tz "Asia/Tokyo" :open "09:00" :close "15:30"}
@@ -91,12 +103,14 @@
     (source/time-windows req (if (= "1h" interval) (Duration/ofDays 180) (Duration/ofDays 36500))))
   (fetch [_ {:keys [symbol interval ^Instant start ^Instant end]}]
     (check-error!
-     (http/get-json (str base-url (URLEncoder/encode ^String symbol "UTF-8"))
-                    {"period1" (.getEpochSecond start)
-                     "period2" (.getEpochSecond end)
-                     "interval" (api-interval interval)
-                     "events" "div,splits"
-                     "includeAdjustedClose" "true"})))
+     (try
+       (http/get-json (str base-url (URLEncoder/encode ^String symbol "UTF-8"))
+                      {"period1" (.getEpochSecond start)
+                       "period2" (.getEpochSecond end)
+                       "interval" (api-interval interval)
+                       "events" "div,splits"
+                       "includeAdjustedClose" "true"})
+       (catch clojure.lang.ExceptionInfo e (throw (fetch-error symbol e))))))
   (records [_ {:keys [interval]} payload]
     (let [r   (get-in (check-error! payload) ["chart" "result" 0])
           tz  (get-in r ["meta" "exchangeTimezoneName"])
