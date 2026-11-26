@@ -21,7 +21,10 @@
             [clojure.string :as str]
             [clojure.tools.logging :as log]
             [jsonista.core :as json]
+            [malli.core :as m]
+            [malli.error :as me]
             [malli.json-schema :as mjs]
+            [malli.transform :as mt]
             [malli.util :as mu])
   (:import (java.io BufferedReader Writer)))
 
@@ -47,8 +50,11 @@ candidates.")
 
 ;; ── tools ───────────────────────────────────────────────────────────────────
 
-(defn- input-schema [malli-schema]
-  (mjs/transform malli-schema))
+(defn- input-schema
+  "JSON Schema for a tool's input. It carries the malli schema it was made from as metadata,
+  so calls are validated against exactly what tools/list advertises (see validate-args)."
+  [malli-schema]
+  (with-meta (mjs/transform malli-schema) {::schema malli-schema}))
 
 (defn- run-summary
   "Registry row → compact, agent-friendly map (no equity curve, no trades)."
@@ -61,13 +67,21 @@ candidates.")
 (defn- symbols-arg [{:keys [symbol symbols]}]
   (vec (or (not-empty symbols) (when symbol [symbol]))))
 
+(def ^:private symbol-shorthand
+  [:map [:symbol {:optional true} [:string {:description "Shorthand for symbols: [symbol]"}]]])
+
+(defn- with-symbols
+  "`symbol` -> `symbols`, as run_backtest does, for tools whose services only know `symbols`."
+  [args]
+  (cond-> (dissoc args :symbol) (:symbol args) (assoc :symbols (symbols-arg args))))
+
 (defn tools
   "Tool definitions: MCP metadata + :handler (fn [sys args] -> JSON-able value)."
   []
   [{:name "list_strategies"
     :title "List strategies"
     :description "Strategies the engine can run, with their parameters, types and defaults."
-    :inputSchema {:type "object" :properties {}}
+    :inputSchema (input-schema [:map])
     :annotations {:readOnlyHint true}
     :handler (fn [sys _] {:strategies (backtests/strategies sys)})}
 
@@ -136,11 +150,12 @@ candidates.")
                       "finished within wait_seconds, poll get_sweep.")
     :inputSchema (input-schema
                   (-> schemas/SweepRequest
+                      (mu/merge symbol-shorthand)
                       (mu/merge [:map [:wait_seconds {:optional true :description "How long to wait (default 300)"}
                                        [:int {:min 0 :max 600}]]])))
     :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
     :handler (fn [sys {:keys [wait_seconds] :as args}]
-               (sweeps/submit! sys (dissoc args :wait_seconds) {:wait-ms (* 1000 (or wait_seconds 300))}))}
+               (sweeps/submit! sys (with-symbols (dissoc args :wait_seconds)) {:wait-ms (* 1000 (or wait_seconds 300))}))}
 
    {:name "get_sweep"
     :title "Get sweep"
@@ -158,12 +173,12 @@ candidates.")
                       "out-of-sample Sharpe, each fold's pick and the current pick (last fold, trained on the "
                       "latest window). If not finished within wait_seconds, poll get_walk_forward.")
     :inputSchema (input-schema
-                  (mu/merge schemas/WalkForwardRequest
+                  (mu/merge (mu/merge schemas/WalkForwardRequest symbol-shorthand)
                             [:map [:wait_seconds {:optional true :description "How long to wait (default 300)"}
                                    [:int {:min 0 :max 600}]]]))
     :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
     :handler (fn [sys {:keys [wait_seconds] :as args}]
-               (dissoc (walkforward/submit! sys (dissoc args :wait_seconds) {:wait-ms (* 1000 (or wait_seconds 300))})
+               (dissoc (walkforward/submit! sys (with-symbols (dissoc args :wait_seconds)) {:wait-ms (* 1000 (or wait_seconds 300))})
                        :equity))}
 
    {:name "get_walk_forward"
@@ -184,7 +199,7 @@ candidates.")
     :title "Get lockbox"
     :description (str "The holdout period reserved from research (bars from its start on are hidden from "
                       "backtests and sweeps) and how many configurations have been evaluated on it.")
-    :inputSchema {:type "object" :properties {}}
+    :inputSchema (input-schema [:map])
     :annotations {:readOnlyHint true}
     :handler (fn [sys _] (lockbox/status sys))}
 
@@ -202,7 +217,7 @@ candidates.")
    {:name "list_universes"
     :title "List universes"
     :description "Point-in-time universes: named ticker sets with membership dates."
-    :inputSchema {:type "object" :properties {}}
+    :inputSchema (input-schema [:map])
     :annotations {:readOnlyHint true}
     :handler (fn [sys _] {:universes (universes/list-universes sys)})}
 
@@ -227,7 +242,7 @@ candidates.")
     :title "List stored data"
     :description (str "Market-data series stored locally (source, symbol, interval), their coverage and "
                       "refresh state (stale, paused, last attempt, next attempt).")
-    :inputSchema {:type "object" :properties {}}
+    :inputSchema (input-schema [:map])
     :annotations {:readOnlyHint true}
     :handler (fn [sys _] (let [{:keys [series enabled]} (refresh/status sys)]
                            {:series series :scheduled_refresh enabled}))}
@@ -297,18 +312,61 @@ candidates.")
     (cond-> {:content [{:type "text" :text text}] :isError (boolean error?)}
       (map? value) (assoc :structuredContent value))))
 
+;; ── argument validation ─────────────────────────────────────────────────────
+;; Agents (local models especially) send arguments that don't match the schema: numbers as
+;; strings, objects as JSON-encoded strings, strategy params at the top level. Without this,
+;; handlers ignored unknown keys silently and crashed on wrong types with errors like
+;; "java.lang.Character cannot be cast to clojure.lang.Associative".
+
+(defn- json-text?
+  "A string that looks like JSON-encoded structure, e.g. \"{\\\"fast\\\": [5]}\"."
+  [v]
+  (and (string? v) (boolean (re-find #"^\s*[\[{]" v))))
+
+(defn- invalid-args-message [tool-name schema args explanation]
+  (let [errors (me/humanize explanation)
+        problems (when (map? errors) errors)
+        unknown (sort (for [[k v] problems :when (and (sequential? v) (some #{"disallowed key"} v))] (name k)))
+        encoded (sort (for [[k _] problems :when (json-text? (get args k))] (name k)))]
+    (str "invalid arguments for " tool-name ": " (json/write-value-as-string errors) "."
+         (when (seq unknown)
+           (str " Unknown argument(s): " (str/join ", " unknown) "."
+                (when (mu/get schema :params)
+                  " Strategy and portfolio params (e.g. fast, slow) go inside `params`: {\"params\": {\"fast\": 10}}.")))
+         (when (seq encoded)
+           (str " " (str/join ", " encoded) " was sent as a string containing JSON; send it as a JSON "
+                "object or array instead, e.g. {\"grid\": {\"fast\": [5, 10]}}.")))))
+
+(defn- validate-args
+  "Coerce a call's arguments to the tool's schema (numeric and boolean strings) and check
+  them, with unknown keys rejected. Returns [args nil] or [nil message]."
+  [{:keys [name inputSchema]} args]
+  (if-let [schema (::schema (meta inputSchema))]
+    (let [closed (mu/closed-schema schema)
+          decoded (m/decode closed args mt/string-transformer)]
+      (if-let [explanation (m/explain closed decoded)]
+        [nil (invalid-args-message name closed decoded explanation)]
+        [decoded nil]))
+    [args nil]))
+
+(defn- call-handler [sys name handler args]
+  (try
+    (tool-result (handler sys args) false)
+    (catch clojure.lang.ExceptionInfo e
+      (if (= :bad-request (:type (ex-data e)))
+        (tool-result {:error (ex-message e)} true)
+        (do (log/error e "MCP tool failed" name)
+            (tool-result {:error (ex-message e)} true))))
+    (catch Exception e
+      (log/error e "MCP tool failed" name)
+      (tool-result {:error (or (ex-message e) (str (class e)))} true))))
+
 (defn- call-tool [sys {:keys [name arguments]}]
-  (if-let [{:keys [handler]} (@tools-by-name name)]
-    (try
-      (tool-result (handler sys (or arguments {})) false)
-      (catch clojure.lang.ExceptionInfo e
-        (if (= :bad-request (:type (ex-data e)))
-          (tool-result {:error (ex-message e)} true)
-          (do (log/error e "MCP tool failed" name)
-              (tool-result {:error (ex-message e)} true))))
-      (catch Exception e
-        (log/error e "MCP tool failed" name)
-        (tool-result {:error (or (ex-message e) (str (class e)))} true)))
+  (if-let [{:keys [handler] :as tool} (@tools-by-name name)]
+    (let [[args problem] (validate-args tool (or arguments {}))]
+      (if problem
+        (tool-result {:error problem} true)
+        (call-handler sys name handler args)))
     (throw (ex-info (str "unknown tool " name) {:rpc-code -32602}))))
 
 ;; ── JSON-RPC ────────────────────────────────────────────────────────────────
