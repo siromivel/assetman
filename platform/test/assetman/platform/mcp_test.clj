@@ -105,3 +105,32 @@
     (is (true? (:isError (call-tool sys "discard_dead_letters" {}))) "needs ids or a filter")
     (is (= {:discarded 2} (:structuredContent (call-tool sys "discard_dead_letters" {:symbol "EEM"}))))
     (is (empty? (get-in (call-tool sys "list_dead_letters" {}) [:structuredContent :dead_letters])))))
+
+(deftest argument-validation
+  ;; The mistakes the market-research agent made in its first runs (feedback items #2, #3).
+  (let [sys (seeded-system)
+        err #(get-in % [:structuredContent :error])]
+    (testing "grid sent as a JSON-encoded string is rejected with a hint, not a ClassCastException"
+      (let [r (call-tool sys "run_sweep" {:strategy "ma_crossover" :symbol "SPY"
+                                          :grid "{\"fast\": [5, 10], \"slow\": [50]}"})]
+        (is (true? (:isError r)))
+        (is (str/includes? (err r) "invalid arguments for run_sweep"))
+        (is (str/includes? (err r) "grid was sent as a string containing JSON"))
+        (is (not (str/includes? (err r) "ClassCastException")))))
+    (testing "strategy params at the top level are unknown arguments, not silently ignored"
+      (let [r (call-tool sys "run_backtest" {:strategy "ma_crossover" :symbol "SPY" :fast 5 :slow 100})]
+        (is (true? (:isError r)))
+        (is (str/includes? (err r) "Unknown argument(s): fast, slow"))
+        (is (str/includes? (err r) "go inside `params`"))))
+    (testing "tools without arguments reject made-up ones too"
+      (is (true? (:isError (call-tool sys "get_lockbox" {:status "done"})))))
+    (testing "numbers sent as strings are coerced"
+      (let [r (call-tool sys "run_backtest" {:strategy "ma_crossover" :symbol "SPY"
+                                             :params {:fast 10} :wait_seconds "30"})]
+        (is (false? (:isError r)))
+        (is (= "done" (get-in r [:structuredContent :status])))))
+    (testing "a well-formed sweep still runs"
+      (let [r (call-tool sys "run_sweep" {:strategy "ma_crossover" :symbol "SPY"
+                                          :grid {:fast [5 10] :slow [50]} :wait_seconds 60})]
+        (is (false? (:isError r)) (str (err r)))
+        (is (= ["SPY"] (get-in r [:structuredContent :spec :symbols])) "symbol works as shorthand, as in run_backtest")))))
