@@ -130,6 +130,15 @@
                                              :params {:fast 10} :wait_seconds "30"})]
         (is (false? (:isError r)))
         (is (= "done" (get-in r [:structuredContent :status])))))
+    (testing "grid is advertised as a plain object (no anyOf for the gateway to rewrite)"
+      (let [tools (get-in (rpc sys 9 "tools/list" {}) [:result :tools])]
+        (doseq [tool ["run_sweep" "run_walk_forward"]
+                :let [grid (get-in (some #(when (= tool (:name %)) %) tools) [:inputSchema :properties :grid])]]
+          (is (= "object" (:type grid)) tool)
+          (is (not (contains? grid :anyOf)) tool))))
+    (testing "the list form of grid is still accepted"
+      (is (false? (:isError (call-tool sys "run_sweep" {:strategy "ma_crossover" :symbol "SPY" :wait_seconds 60
+                                                         :grid [{:param "fast" :values [5 10]}]})))))
     (testing "a well-formed sweep still runs"
       (let [r (call-tool sys "run_sweep" {:strategy "ma_crossover" :symbol "SPY"
                                           :grid {:fast [5 10] :slow [50]} :wait_seconds 60})]

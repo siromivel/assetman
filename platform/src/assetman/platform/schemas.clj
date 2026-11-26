@@ -68,8 +68,15 @@
    [:members [:vector {:min 1} UniverseMember]]])
 
 (def Grid
+  ;; Validation accepts both forms; the advertised JSON Schema is the object form only.
+  ;; An `anyOf` here is rewritten by the MLflow AI Gateway, after which models send grid
+  ;; as a JSON-encoded string (market-research run 4, trace 1972a391).
   [:or {:description (str "Params to sweep and their values, e.g. {\"fast\": [5, 10, 20], \"slow\": [50, 100]}. "
-                          "Every combination is one backtest (at most 500).")}
+                          "Every combination is one backtest (at most 500).")
+        :json-schema {:type "object"
+                      :description (str "Params to sweep and their values, e.g. {\"fast\": [5, 10, 20], \"slow\": [50, 100]}. "
+                                        "Every combination is one backtest (at most 500).")
+                      :additionalProperties {:type "array" :minItems 1}}}
    [:map-of :keyword [:vector {:min 1} [:or number? :string :boolean]]]
    [:vector {:min 1} [:map [:param :string] [:values [:vector {:min 1} [:or number? :string :boolean]]]]]])
 
