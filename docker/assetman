@@ -1,0 +1,4 @@
+#!/bin/sh
+# assetman CLI inside the container: starts the JVM with the classpath computed at build time.
+exec java --enable-native-access=ALL-UNNAMED -cp "$(cat /app/classpath)" \
+  clojure.main -m assetman.platform.cli "$@"

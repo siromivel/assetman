@@ -48,13 +48,12 @@ COPY --from=engine /app/engine/.venv /app/engine/.venv
 COPY platform/src /app/platform/src
 COPY platform/resources /app/platform/resources
 
-RUN cat > /usr/local/bin/assetman <<'EOF' && chmod 0755 /usr/local/bin/assetman
-#!/bin/sh
-exec java --enable-native-access=ALL-UNNAMED -cp "$(cat /app/classpath)" \
-  clojure.main -m assetman.platform.cli "$@"
-EOF
-
-RUN useradd --uid 10001 --user-group --create-home --home-dir /home/assetman assetman \
+# A plain COPY + chmod (no heredoc, no COPY --chmod) so the legacy builder works too.
+# Docker without the buildx plugin (e.g. Manjaro's `docker` package on its own) leaves a
+# heredoc-written script empty, and the container then fails with "exec format error".
+COPY docker/assetman /usr/local/bin/assetman
+RUN chmod 0755 /usr/local/bin/assetman \
+ && useradd --uid 10001 --user-group --create-home --home-dir /home/assetman assetman \
  && install -d -o assetman -g assetman /data /app/platform/classes
 
 ENV JAVA_HOME=/opt/java/openjdk \
