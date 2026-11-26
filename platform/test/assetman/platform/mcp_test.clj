@@ -122,8 +122,9 @@
         (is (true? (:isError r)))
         (is (str/includes? (err r) "Unknown argument(s): fast, slow"))
         (is (str/includes? (err r) "go inside `params`"))))
-    (testing "tools without arguments reject made-up ones too"
-      (is (true? (:isError (call-tool sys "get_lockbox" {:status "done"})))))
+    (testing "tools without parameters ignore made-up arguments (nothing can be lost)"
+      (is (false? (:isError (call-tool sys "get_lockbox" {:symbols "[\"SPY\"]"}))))
+      (is (false? (:isError (call-tool sys "list_strategies" {:name "ma_crossover"})))))
     (testing "numbers sent as strings are coerced"
       (let [r (call-tool sys "run_backtest" {:strategy "ma_crossover" :symbol "SPY"
                                              :params {:fast 10} :wait_seconds "30"})]

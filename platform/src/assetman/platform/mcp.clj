@@ -339,14 +339,20 @@ candidates.")
 
 (defn- validate-args
   "Coerce a call's arguments to the tool's schema (numeric and boolean strings) and check
-  them, with unknown keys rejected. Returns [args nil] or [nil message]."
+  them, with unknown keys rejected. Returns [args nil] or [nil message].
+
+  A tool with no parameters ignores whatever it's sent instead: nothing can be lost, and
+  local models often invent arguments for such tools. Rejecting them sent the
+  market-research agent into a 25-call loop (its run 3, trace 290beb98)."
   [{:keys [name inputSchema]} args]
   (if-let [schema (::schema (meta inputSchema))]
-    (let [closed (mu/closed-schema schema)
-          decoded (m/decode closed args mt/string-transformer)]
-      (if-let [explanation (m/explain closed decoded)]
-        [nil (invalid-args-message name closed decoded explanation)]
-        [decoded nil]))
+    (if (empty? (m/entries schema))
+      [{} nil]
+      (let [closed (mu/closed-schema schema)
+            decoded (m/decode closed args mt/string-transformer)]
+        (if-let [explanation (m/explain closed decoded)]
+          [nil (invalid-args-message name closed decoded explanation)]
+          [decoded nil])))
     [args nil]))
 
 (defn- call-handler [sys name handler args]
