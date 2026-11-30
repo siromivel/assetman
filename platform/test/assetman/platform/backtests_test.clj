@@ -5,9 +5,11 @@
             [assetman.platform.store :as store]
             [assetman.platform.stub-engine :as stub]
             [assetman.platform.system :as system]
-            [assetman.platform.test-util :refer [temp-dir]]
-            [clojure.test :refer [deftest is testing]])
+            [assetman.platform.test-util :refer [open-system with-temp-dirs]]
+            [clojure.test :refer [deftest is testing use-fixtures]])
   (:import (java.time LocalDate)))
+
+(use-fixtures :each with-temp-dirs)
 
 (def ^:private series {:source "yahoo" :symbol "SPY" :interval "1d"})
 
@@ -17,7 +19,7 @@
      :open close :high close :low close :close close :adj-close nil :volume 1.0}))
 
 (defn- sys-with-data [state]
-  (let [sys (system/open {:data-dir (temp-dir) :engine (stub/stub state)})]
+  (let [sys (open-system {:engine (stub/stub state)})]
     (store/write-bars! (:data-dir sys) series (bars "2024-01-01" 60 100.0))
     ;; register coverage the way ingest would
     (catalog/upsert-series! (:catalog sys) series
@@ -161,7 +163,7 @@
                 (throw (ex-info (str "X has no symbol " symbol " (Invalid symbol.)")
                                 {:unknown-symbol? true :retryable? false})))
               (records [_ _ p] p) (record->bar [_ _ r] r))
-        sys (system/open {:data-dir (temp-dir) :engine (stub/stub (stub/new-state)) :sources {"x" src}})
+        sys (open-system {:engine (stub/stub (stub/new-state)) :sources {"x" src}})
         e (try (bt/identify sys {:strategy "ma_crossover" :symbols ["EEM"] :source "x"}) nil
                (catch clojure.lang.ExceptionInfo e e))]
     (is (= :bad-request (:type (ex-data e))))

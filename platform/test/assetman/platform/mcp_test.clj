@@ -1,12 +1,14 @@
 (ns assetman.platform.mcp-test
   (:require [assetman.platform.api :as api]
             [assetman.platform.mcp :as mcp]
-            [assetman.platform.test-util :refer [add-dead-letters! seeded-system]]
+            [assetman.platform.test-util :refer [add-dead-letters! seeded-system with-temp-dirs]]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [jsonista.core :as json]
             [ring.mock.request :as mock])
   (:import (java.io BufferedReader StringReader StringWriter)))
+
+(use-fixtures :each with-temp-dirs)
 
 (defn- rpc [sys id method params]
   (mcp/handle sys {:jsonrpc "2.0" :id id :method method :params params}))

@@ -6,11 +6,13 @@
             [assetman.platform.refresh :as refresh]
             [assetman.platform.source :as source]
             [assetman.platform.store :as store]
-            [assetman.platform.test-util :refer [temp-system]]
+            [assetman.platform.test-util :refer [temp-system with-temp-dirs]]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [next.jdbc :as jdbc])
   (:import (java.time Duration Instant)))
+
+(use-fixtures :each with-temp-dirs)
 
 (defn- fake-system [state]
   (assoc (temp-system {"fake" (fake-source state)}) :ingest-retry {:attempts 2 :base-ms 1}))

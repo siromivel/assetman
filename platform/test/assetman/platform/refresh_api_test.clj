@@ -3,11 +3,13 @@
   (:require [assetman.platform.api :as api]
             [assetman.platform.etl-test :refer [fake-source]]
             [assetman.platform.mcp :as mcp]
-            [assetman.platform.test-util :refer [temp-system]]
+            [assetman.platform.test-util :refer [temp-system with-temp-dirs]]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [jsonista.core :as json]
             [ring.mock.request :as mock]))
+
+(use-fixtures :each with-temp-dirs)
 
 (defn- fake-system []
   (assoc (temp-system {"fake" (fake-source (atom {:down-windows #{} :calls (atom 0)}))})

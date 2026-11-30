@@ -3,8 +3,10 @@
             [assetman.platform.catalog :as catalog]
             [assetman.platform.lockbox :as lockbox]
             [assetman.platform.sweeps :as sweeps]
-            [assetman.platform.test-util :refer [seeded-system]]
-            [clojure.test :refer [deftest is testing]]))
+            [assetman.platform.test-util :refer [seeded-system with-temp-dirs]]
+            [clojure.test :refer [deftest is testing use-fixtures]]))
+
+(use-fixtures :each with-temp-dirs)
 
 (defn- bad-request [f]
   (try (f) nil
