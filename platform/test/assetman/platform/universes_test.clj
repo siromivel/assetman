@@ -2,11 +2,13 @@
   (:require [assetman.platform.api :as api]
             [assetman.platform.backtests :as bt]
             [assetman.platform.stub-engine :as stub]
-            [assetman.platform.test-util :refer [seeded-system]]
+            [assetman.platform.test-util :refer [seeded-system with-temp-dirs]]
             [assetman.platform.universes :as universes]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [jsonista.core :as json]
             [ring.mock.request :as mock]))
+
+(use-fixtures :each with-temp-dirs)
 
 (deftest csv-and-normalization
   (is (= [{:symbol "AAPL" :from "1990-01-01" :to nil} {:symbol "ENRN" :from nil :to "2001-12-02"}]

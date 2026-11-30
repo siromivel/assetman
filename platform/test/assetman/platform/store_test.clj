@@ -1,8 +1,10 @@
 (ns assetman.platform.store-test
   (:require [assetman.platform.store :as store]
-            [assetman.platform.test-util :refer [temp-dir]]
-            [clojure.test :refer [deftest is testing]])
+            [assetman.platform.test-util :refer [temp-dir with-temp-dirs]]
+            [clojure.test :refer [deftest is testing use-fixtures]])
   (:import (java.time LocalDateTime)))
+
+(use-fixtures :each with-temp-dirs)
 
 ;; Same vectors as engine/tests/test_data.py — keep in sync.
 (deftest encode-segment-matches-engine

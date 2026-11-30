@@ -7,23 +7,62 @@
             [jsonista.core :as json])
   (:import (java.time LocalDate)
            (java.nio.file Files)
-           (java.nio.file.attribute FileAttribute)))
+           (java.nio.file.attribute FileAttribute)
+           (java.util.concurrent ExecutorService TimeUnit)))
 
 (defn fixture [name] (json/read-value (slurp (io/resource (str "fixtures/" name)))))
 
-(defn temp-dir []
-  (str (Files/createTempDirectory "assetman-test" (make-array FileAttribute 0))))
+;; what the running test has to clean up: atom of {:dirs [path] :systems [system]}
+(def ^:private ^:dynamic *resources* nil)
+
+(defn- register! [k v]
+  (swap! *resources* update k conj v)
+  v)
+
+(defn- stop-workers!
+  "Let a system's workers finish what is queued, so none of them writes to its data
+  dir later. Not shutdownNow: a dropped job would stay in the process-wide in-flight
+  maps, and a later test submitting the same job would wait on it forever."
+  [{:keys [executor ingest-executor]}]
+  (doseq [^ExecutorService ex [executor ingest-executor]]
+    (.shutdown ex)
+    (.awaitTermination ex 10 TimeUnit/SECONDS)))
+
+(defn- delete-tree! [dir]
+  (run! #(io/delete-file % true) (reverse (file-seq (io/file dir)))))
+
+(defn with-temp-dirs
+  "Fixture (:each): afterwards stops the systems and deletes the temp dirs the test opened."
+  [f]
+  (binding [*resources* (atom {})]
+    (try (f)
+         (finally
+           (let [{:keys [dirs systems]} @*resources*]
+             (run! stop-workers! systems)
+             (run! delete-tree! dirs))))))
+
+(defn temp-dir
+  "A fresh directory, deleted after the test (see with-temp-dirs)."
+  []
+  (when-not *resources*
+    (throw (ex-info "no temp-dir cleanup here: add (use-fixtures :each with-temp-dirs) to the test ns" {})))
+  (register! :dirs (str (Files/createTempDirectory "assetman-test" (make-array FileAttribute 0)))))
+
+(defn open-system
+  "system/open on a fresh temp dir; stopped after the test (see with-temp-dirs)."
+  [opts]
+  (register! :systems (system/open (assoc opts :data-dir (temp-dir)))))
 
 (defn temp-system
   ([] (temp-system system/sources))
-  ([sources] (system/open {:data-dir (temp-dir) :sources sources})))
+  ([sources] (open-system {:sources sources})))
 
 (defn seeded-system
   "System with the stub engine (optionally over a given stub state) and 30 daily
   bars each of yahoo SPY and QQQ stored, 2024-01-01 through 2024-01-30."
   ([] (seeded-system (stub/new-state)))
   ([state]
-  (let [sys (system/open {:data-dir (temp-dir) :engine (stub/stub state)})]
+  (let [sys (open-system {:engine (stub/stub state)})]
     (doseq [sym ["SPY" "QQQ"]
             :let [series {:source "yahoo" :symbol sym :interval "1d"}]]
       (store/write-bars! (:data-dir sys) series

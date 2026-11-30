@@ -2,8 +2,10 @@
   (:require [assetman.platform.backtests :as bt]
             [assetman.platform.stub-engine :as stub]
             [assetman.platform.sweeps :as sweeps]
-            [assetman.platform.test-util :refer [seeded-system]]
-            [clojure.test :refer [deftest is testing]]))
+            [assetman.platform.test-util :refer [seeded-system with-temp-dirs]]
+            [clojure.test :refer [deftest is testing use-fixtures]]))
+
+(use-fixtures :each with-temp-dirs)
 
 (defn- bad-request? [f]
   (= :bad-request (:type (ex-data (try (f) nil (catch clojure.lang.ExceptionInfo e e))))))

@@ -1,9 +1,11 @@
 (ns assetman.platform.api-test
   (:require [assetman.platform.api :as api]
-            [assetman.platform.test-util :refer [add-dead-letters! seeded-system]]
-            [clojure.test :refer [deftest is testing]]
+            [assetman.platform.test-util :refer [add-dead-letters! seeded-system with-temp-dirs]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [jsonista.core :as json]
             [ring.mock.request :as mock]))
+
+(use-fixtures :each with-temp-dirs)
 
 (defn- app [] (api/handler (seeded-system)))
 

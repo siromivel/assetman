@@ -1,9 +1,11 @@
 (ns assetman.platform.web-test
   (:require [assetman.platform.api :as api]
-            [assetman.platform.test-util :refer [add-dead-letters! seeded-system]]
+            [assetman.platform.test-util :refer [add-dead-letters! seeded-system with-temp-dirs]]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [ring.mock.request :as mock]))
+
+(use-fixtures :each with-temp-dirs)
 
 (defn- body [resp] (let [b (:body resp)] (if (string? b) b (some-> b slurp))))
 

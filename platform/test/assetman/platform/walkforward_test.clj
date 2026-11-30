@@ -3,10 +3,12 @@
             [assetman.platform.catalog :as catalog]
             [assetman.platform.lockbox :as lockbox]
             [assetman.platform.stub-engine :as stub]
-            [assetman.platform.test-util :refer [seeded-system]]
+            [assetman.platform.test-util :refer [seeded-system with-temp-dirs]]
             [assetman.platform.walkforward :as wf]
-            [clojure.test :refer [deftest is testing]])
+            [clojure.test :refer [deftest is testing use-fixtures]])
   (:import (java.time LocalDate)))
+
+(use-fixtures :each with-temp-dirs)
 
 (defn- bad-request [f]
   (try (f) nil

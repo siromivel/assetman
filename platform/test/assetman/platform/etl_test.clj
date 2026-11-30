@@ -4,9 +4,11 @@
             [assetman.platform.etl :as etl]
             [assetman.platform.source :as source]
             [assetman.platform.store :as store]
-            [assetman.platform.test-util :refer [add-dead-letters! temp-system]]
-            [clojure.test :refer [deftest is testing]])
+            [assetman.platform.test-util :refer [add-dead-letters! temp-system with-temp-dirs]]
+            [clojure.test :refer [deftest is testing use-fixtures]])
   (:import (java.time Duration Instant)))
+
+(use-fixtures :each with-temp-dirs)
 
 (def ^:private day (Duration/ofDays 1))
 (def ^:private t0 (Instant/parse "2024-01-01T00:00:00Z"))
