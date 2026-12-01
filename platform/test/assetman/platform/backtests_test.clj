@@ -149,6 +149,21 @@
     (is (= "done" (:status (bt/submit! sys req wait))))
     (is (= 1 (count (:calls @state))))))
 
+(deftest systems-do-not-share-jobs
+  (let [latch (promise)
+        state-a (doto (stub/new-state) (swap! assoc :latch latch))
+        state-b (stub/new-state)
+        a (sys-with-data state-a)
+        b (sys-with-data state-b)]
+    (try
+      (let [run-a (bt/submit! a req {})
+            run-b (bt/submit! b req wait)]
+        (is (= (:id run-a) (:id run-b)))
+        (is (= "done" (:status run-b)) "runs although the other system's identical run is in flight")
+        (is (= 1 (count (:calls @state-b)))))
+      (finally (deliver latch true)))
+    (is (= "done" (:status (bt/submit! a req wait))))))
+
 (deftest no-data-in-range-is-a-bad-request
   (let [sys (sys-with-data (stub/new-state))]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no yahoo/1d bars for SPY"

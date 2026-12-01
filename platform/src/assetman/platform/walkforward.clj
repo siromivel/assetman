@@ -201,11 +201,14 @@
                                               (str (count (remove #(= "done" (:status %)) tests))
                                                    " test run(s) failed"))}))))
 
+;; [data-dir walk-forward-id] -> future. Ids are content hashes, so two systems can have the same one.
 (defonce ^:private drivers (ConcurrentHashMap.))
 
+(defn- driver-key [{:keys [data-dir]} id] [data-dir id])
+
 (defn- start-driver! [{:keys [catalog] :as sys} id]
-  (.computeIfAbsent ^ConcurrentHashMap drivers id
-                    (fn [_]
+  (.computeIfAbsent ^ConcurrentHashMap drivers (driver-key sys id)
+                    (fn [k]
                       (catalog/update-walk-forward! catalog id {:status "running" :worker catalog/this-worker})
                       (future
                         (try (drive! sys id)
@@ -213,7 +216,15 @@
                                (log/warn e (str "walk-forward " id " failed"))
                                (catalog/update-walk-forward! catalog id {:status "failed"
                                                                          :error (or (ex-message e) (str (class e)))}))
-                             (finally (.remove ^ConcurrentHashMap drivers id)))))))
+                             (finally (.remove ^ConcurrentHashMap drivers k)))))))
+
+(defn await-drivers
+  "Wait for the system's running walk-forwards to finish, at most `wait-ms` in
+  total. Returns whether none is left running."
+  [{:keys [data-dir]} wait-ms]
+  (let [running (for [[[dir _] fut] drivers :when (= dir data-dir)] {:future fut})]
+    (jobs/await-all running wait-ms)
+    (every? #(future-done? (:future %)) running)))
 
 ;; ── API ─────────────────────────────────────────────────────────────────────
 
@@ -235,7 +246,7 @@
                                   :test_metrics (:metrics t))))
                        (:folds wf))
            status (if (and (= "running" (:status wf))
-                           (not (.containsKey ^ConcurrentHashMap drivers id))
+                           (not (.containsKey ^ConcurrentHashMap drivers (driver-key sys id)))
                            (catalog/orphaned? {:status "running" :worker (:worker wf)}))
                     "interrupted"
                     (:status wf))
@@ -297,6 +308,6 @@
       (when-not (= "done" (:status existing))
         (start-driver! sys id))
       (when wait-ms
-        (when-let [d (.get ^ConcurrentHashMap drivers id)]
+        (when-let [d (.get ^ConcurrentHashMap drivers (driver-key sys id))]
           (deref d wait-ms nil)))
       (get-walk-forward sys id))))

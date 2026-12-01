@@ -337,7 +337,10 @@
 
 (defn executor ^ExecutorService [] (jobs/executor "backtest-worker"))
 
+;; [data-dir run-id] -> future. Run ids are content hashes, so two systems can have the same one.
 (defonce ^:private jobs (ConcurrentHashMap.))
+
+(defn- job-key [{:keys [data-dir]} id] [data-dir id])
 
 (defn- execute! [{:keys [engine catalog data-dir]} {:keys [id spec]}]
   (catalog/backtest-started! catalog id)
@@ -354,10 +357,10 @@
                                                 :error (or (ex-message e) (str (class e)))})))))
 
 (defn- enqueue! [{:keys [^ExecutorService executor] :as sys} job]
-  (.computeIfAbsent ^ConcurrentHashMap jobs (:id job)
-                    (fn [id] (.submit executor ^Callable (fn []
-                                                           (try (execute! sys job)
-                                                                (finally (.remove ^ConcurrentHashMap jobs id))))))))
+  (.computeIfAbsent ^ConcurrentHashMap jobs (job-key sys (:id job))
+                    (fn [k] (.submit executor ^Callable (fn []
+                                                          (try (execute! sys job)
+                                                               (finally (.remove ^ConcurrentHashMap jobs k))))))))
 
 (defn downsample-equity
   "Thin an equity curve to roughly `max-points` points for display: per bucket keep
@@ -436,7 +439,7 @@
   (let [{:keys [row enqueue?]} (catalog/claim-backtest! (:catalog sys) (assoc job :worker catalog/this-worker))]
     {:id (:id job)
      :cached? (and (not enqueue?) (= "done" (:status row)))
-     :future (if enqueue? (enqueue! sys job) (.get ^ConcurrentHashMap jobs (:id job)))}))
+     :future (if enqueue? (enqueue! sys job) (.get ^ConcurrentHashMap jobs (job-key sys (:id job))))}))
 
 (defn await-all
   "Wait for launched jobs to finish, at most `wait-ms` in total."
