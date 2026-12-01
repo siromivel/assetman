@@ -75,6 +75,9 @@
     (testing "the final fold is the current pick, with no test"
       (is (some? (:pick (last (:folds r)))))
       (is (nil? (:test_run (last (:folds r))))))
+    (testing "folds are counted by outcome"
+      (is (= {:folds 5 :test_folds 4 :positive 4 :negative 0 :flat 0 :no_trade 0 :no_pick 0 :unfinished 0}
+             (:fold_counts r))))
     (testing "stitched out-of-sample result"
       (is (= 4 (count (get-in r [:equity :values]))) "stub runs have one bar each")
       (is (number? (get-in r [:metrics :total_return_pct])))
@@ -109,6 +112,20 @@
     (let [again (sweeps/get-sweep sys (:id sw))]
       (is (= (stats sw) (stats again)) "same trials and dsr")
       (is (= 13 (get-in again [:best :selection :trials_any_range])) "3 cells + 5 train windows of 2"))))
+
+(deftest fold-outcomes-add-up
+  (let [fold (fn [ret trades] {:test ["a" "b"] :pick {:run "x"} :test_status "done"
+                               :test_metrics {:total_return_pct ret :trades trades}})
+        folds (concat (repeat 9 (fold 1.5 2)) (repeat 4 (fold -0.5 1))
+                      [(fold 0.0 0)
+                       (fold 0.0 2)
+                       {:test ["a" "b"] :pick nil}
+                       {:test ["a" "b"]}
+                       {:test ["a" "b"] :pick {:run "x"} :test_status "failed"}
+                       {:test nil :pick {:run "x"}}])
+        counts (wf/fold-counts folds)]
+    (is (= {:folds 19 :test_folds 18 :positive 9 :negative 4 :flat 1 :no_trade 1 :no_pick 1 :unfinished 2} counts))
+    (is (= (:test_folds counts) (reduce + (vals (dissoc counts :folds :test_folds)))))))
 
 (deftest systems-do-not-share-drivers
   (let [latch (promise)

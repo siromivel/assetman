@@ -308,7 +308,7 @@ Run `platform <command> --help` for options.")
                   :best_sharpe (fmt (get-in best [:metrics :sharpe])) :last_requested_at last_requested_at}))
         0)))
 
-(defn- print-walk-forward [{:keys [id config folds status error metrics in_sample efficiency selection spec]}]
+(defn- print-walk-forward [{:keys [id config folds status error metrics in_sample efficiency selection spec fold_counts]}]
   (println (str "walk-forward " id " · " (:strategy spec) " " (str/join "," (:symbols spec)) " " (:interval spec)
                 " · train " (:train config) (when (:anchored config) " (anchored)") ", test " (:test config)
                 ", pick by " (:select_by config) " · " (:start config) " → " (:end config) " · " status
@@ -320,6 +320,13 @@ Run `platform <command> --help` for options.")
                      :is_sharpe (fmt (get-in pick [:metrics :sharpe]))
                      :oos_sharpe (fmt (:sharpe test_metrics)) :oos_return_pct (fmt (:total_return_pct test_metrics))
                      :status (or test_status sweep_status)}))
+  (when fold_counts
+    (println)
+    (println (str (:folds fold_counts) " folds, " (:test_folds fold_counts) " with a test window: "
+                  (str/join ", " (for [k [:positive :negative :flat :no_trade :no_pick :unfinished]
+                                       :let [n (k fold_counts)]
+                                       :when (or (pos? n) (#{:positive :negative} k))]
+                                   (str n " " (str/replace (name k) "_" "-")))))))
   (when metrics
     (println)
     (println (str "out-of-sample: return " (fmt (:total_return_pct metrics)) "% (buy & hold "
