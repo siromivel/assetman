@@ -50,6 +50,9 @@
 
 (deftest discovery
   (let [app (app)]
+    (let [{:keys [status version commit]} (:json (call app (mock/request :get "/api/health")))]
+      (is (= ["ok" "0.1.0"] [status version]))
+      (is (seq commit)))
     (is (= "ma_crossover" (get-in (call app (mock/request :get "/api/strategies")) [:json 0 :name])))
     (is (= 30 (get-in (call app (mock/request :get "/api/series")) [:json 0 :rows])))
     (let [spec (:json (call app (mock/request :get "/openapi.json")))]

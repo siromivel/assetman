@@ -239,33 +239,77 @@
 (defn backtest [ds id]
   (decode-backtest (jdbc/execute-one! ds ["SELECT * FROM backtests WHERE id=?" id] opts)))
 
+(defn- backtest-clauses
+  "WHERE clauses [sql & args] for backtest filters (see backtests)."
+  [{:keys [strategy symbol status start end] :as filters}]
+  (cond-> []
+    strategy (conj ["strategy = ?" strategy])
+    symbol (conj ["EXISTS (SELECT 1 FROM json_each(symbols) WHERE value = ? OR value LIKE ('%:' || ?))"
+                  symbol symbol])
+    status (conj ["status = ?" status])
+    (contains? filters :start) (conj ["json_extract(spec, '$.start') IS ?" start])
+    (contains? filters :end) (conj ["json_extract(spec, '$.end') IS ?" end])))
+
 (defn backtests
   "Most recently requested first. Filters: :strategy :symbol (matches portfolios
-  containing it, with or without a source prefix) :status :limit."
-  [ds {:keys [strategy symbol status limit] :or {limit 50}}]
-  (let [clauses (cond-> []
-                  strategy (conj ["strategy = ?" strategy])
-                  symbol (conj ["EXISTS (SELECT 1 FROM json_each(symbols) WHERE value = ? OR value LIKE ('%:' || ?))"
-                                symbol symbol])
-                  status (conj ["status = ?" status]))
-        where (when (seq clauses) (str " WHERE " (str/join " AND " (map first clauses))))]
+  containing it, with or without a source prefix) :status :limit, and :start / :end
+  (the spec's exact dates; nil matches runs without one)."
+  [ds {:keys [limit] :or {limit 50} :as filters}]
+  (let [clauses (backtest-clauses filters)]
     (mapv decode-backtest
-          (jdbc/execute! ds (into [(str "SELECT * FROM backtests" where
+          (jdbc/execute! ds (into [(str "SELECT * FROM backtests" (where clauses)
                                         " ORDER BY last_requested_at DESC LIMIT ?")]
                                   (concat (mapcat rest clauses) [limit])) opts))))
 
+(defn backtests-page
+  "Newest created first, an order that repeated requests don't change, so it can be
+  paged. Filters as for backtests, plus :after [created_at id] of the previous page's
+  last row."
+  [ds {:keys [limit after] :or {limit 50} :as filters}]
+  (let [clauses (cond-> (backtest-clauses filters)
+                  after (conj (into ["(created_at, id) < (?, ?)"] after)))]
+    (mapv decode-backtest
+          (jdbc/execute! ds (into [(str "SELECT * FROM backtests" (where clauses)
+                                        " ORDER BY created_at DESC, id DESC LIMIT ?")]
+                                  (concat (mapcat rest clauses) [limit])) opts))))
+
+;; $.offline is absent or false for runs on stored data
+(def ^:private offline-matches "COALESCE(json_extract(spec, '$.offline'), 0) = ?")
+
+(defn- family-rows
+  "Finished research runs of the same strategy, tickers, interval, source and kind of
+  data (stored or synthetic), one per distinct spec, matching `extra` ([sql & args])
+  too. Repeats of a spec (after a data refresh or an engine change) are one variant:
+  the newest stands for it."
+  [ds {:keys [strategy symbols interval source offline]} [extra & args]]
+  (->> (jdbc/execute! ds (into [(str "SELECT id, metrics, spec FROM backtests
+                                      WHERE strategy=? AND symbols=? AND interval=? AND source=? AND status='done'
+                                        AND json_extract(spec, '$.holdout') IS NULL
+                                        AND json_extract(spec, '$.walk_forward') IS NULL
+                                        AND " offline-matches extra
+                                     " ORDER BY created_at, id")
+                                strategy (json/write-value-as-string symbols) interval source (if offline 1 0)]
+                               args) opts)
+       (map decode-backtest)
+       (into {} (map (juxt :spec identity)))
+       vals
+       vec))
+
 (defn backtest-family
-  "Finished research runs of the same strategy on the same tickers, interval and
-  source: the variants tried on this data (any params, ranges, weights). For
-  selection-bias stats; holdout evaluations and walk-forward test runs (chosen
-  without seeing their data) aren't variants."
-  [ds {:keys [strategy symbols interval source]}]
-  (mapv decode-backtest
-        (jdbc/execute! ds ["SELECT id, metrics, spec FROM backtests
-                            WHERE strategy=? AND symbols=? AND interval=? AND source=? AND status='done'
-                              AND json_extract(spec, '$.holdout') IS NULL
-                              AND json_extract(spec, '$.walk_forward') IS NULL"
-                           strategy (json/write-value-as-string symbols) interval source] opts)))
+  "The variants tried over exactly these dates: finished research runs of the same
+  strategy on the same tickers, interval, source and [start, end) (any params or
+  weights), one per distinct spec. Dates are compared as normalized in specs, and a
+  null (open) date matches only null. For selection-bias stats; holdout evaluations
+  and walk-forward test runs (chosen without seeing their data) aren't variants, and
+  synthetic-data runs and runs on stored data are never in the same family."
+  [ds {:keys [start end] :as spec}]
+  (family-rows ds spec [" AND json_extract(spec, '$.start') IS ? AND json_extract(spec, '$.end') IS ?"
+                        start end]))
+
+(defn backtest-family-any-range
+  "Like backtest-family, over any dates (each range a variant was tried on counts)."
+  [ds spec]
+  (family-rows ds spec [""]))
 
 ;; Runs by id (any order; missing ids are skipped).
 (defn backtests-by-id [ds ids]
@@ -354,11 +398,14 @@
                                      limit] opts)))
 
 (defn walk-forward-family
-  "Finished walk-forwards of the same strategy on the same tickers, interval and source."
-  [ds {:keys [strategy symbols interval source]}]
-  (mapv decode-wf (jdbc/execute! ds ["SELECT id, metrics FROM walk_forwards
-                                      WHERE strategy=? AND symbols=? AND interval=? AND source=? AND status='done'"
-                                     strategy (json/write-value-as-string symbols) interval source] opts)))
+  "Finished walk-forwards of the same strategy on the same tickers, interval, source
+  and kind of data (stored or synthetic), over any dates."
+  [ds {:keys [strategy symbols interval source spec]}]
+  (mapv decode-wf (jdbc/execute! ds [(str "SELECT id, metrics FROM walk_forwards
+                                           WHERE strategy=? AND symbols=? AND interval=? AND source=?
+                                             AND status='done' AND " offline-matches)
+                                     strategy (json/write-value-as-string symbols) interval source
+                                     (if (:offline spec) 1 0)] opts)))
 
 (defn put-walk-forward!
   "Insert a walk-forward (status running), or count another request for it."

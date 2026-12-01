@@ -226,10 +226,37 @@
     (jobs/await-all running wait-ms)
     (every? #(future-done? (:future %)) running)))
 
+;; ── fold summary ────────────────────────────────────────────────────────────
+
+(defn- fold-outcome
+  "What a fold's test window came to: :positive / :negative / :flat by its return,
+  :no_trade, :no_pick (no train cell had the selection metric, so nothing was
+  tested) or :unfinished."
+  [{:keys [pick test_status test_metrics] :as fold}]
+  (let [ret (:total_return_pct test_metrics)]
+    (cond
+      (and (contains? fold :pick) (nil? pick)) :no_pick
+      (not= "done" test_status) :unfinished
+      (some-> (:trades test_metrics) zero?) :no_trade
+      (nil? ret) :unfinished
+      (pos? ret) :positive
+      (neg? ret) :negative
+      :else :flat)))
+
+(defn fold-counts
+  "Counts over folds as returned by get-walk-forward. :folds includes the final
+  train-only fold; the outcomes add up to :test_folds."
+  [folds]
+  (let [tests (filter :test folds)]
+    (merge {:folds (count folds) :test_folds (count tests)
+            :positive 0 :negative 0 :flat 0 :no_trade 0 :no_pick 0 :unfinished 0}
+           (frequencies (map fold-outcome tests)))))
+
 ;; ── API ─────────────────────────────────────────────────────────────────────
 
 (defn get-walk-forward
-  "The analysis with per-fold sweep/test status and metrics; when done, the
+  "The analysis with per-fold sweep/test status and metrics, and :fold_counts (how
+  many test windows were positive, negative, without trades, …); when done, the
   stitched out-of-sample curve (thinned to `max-points`) and a selection report
   across the walk-forwards tried on this data. A running analysis whose driving
   process died reports status `interrupted` (submit it again to resume)."
@@ -255,14 +282,13 @@
                       (stitch (mapv #(backtests/read-result data-dir (:test_run %)) tests) (init-cash wf)))
            is-sharpes (keep #(get-in % [:pick :metrics :sharpe]) (filter :test folds))
            oos (:metrics stitched)]
-       (cond-> (assoc (dissoc wf :worker) :folds folds :status status)
+       (cond-> (assoc (dissoc wf :worker) :folds folds :fold_counts (fold-counts folds) :status status)
          stitched
          (assoc :equity (cond-> (:equity stitched) max-points (backtests/downsample-equity max-points))
                 :in_sample {:mean_sharpe (when (seq is-sharpes) (/ (reduce + is-sharpes) (count is-sharpes)))}
                 :efficiency (let [m (when (seq is-sharpes) (/ (reduce + is-sharpes) (count is-sharpes)))]
                               (when (and m (pos? m) (:sharpe oos)) (/ (:sharpe oos) m)))
-                :selection (selection/report oos (map #(get-in % [:metrics :sr_period])
-                                                      (catalog/walk-forward-family catalog wf)))))))))
+                :selection (selection/for-walk-forward catalog wf oos)))))))
 
 (defn list-walk-forwards [{:keys [catalog]} opts]
   (mapv #(dissoc % :worker :folds) (catalog/walk-forwards catalog opts)))

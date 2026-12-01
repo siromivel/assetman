@@ -493,7 +493,7 @@
   (let [short (filter :short warmup)
         early (filter :ends_early coverage)
         excluded (:excluded_missing_data survivorship)
-        {:keys [trials psr dsr]} selection]
+        {:keys [trials trials_any_range psr dsr]} selection]
     [:section.card.bias
      [:h2 "Bias checks"]
      [:ul.checks
@@ -528,7 +528,7 @@
         (check-row false "Hand-picked tickers" (:note survivorship)))
       (when trials
         (check-row (and dsr (>= dsr 0.95))
-                   (str trials " variant" (when (> trials 1) "s") " tried on this data")
+                   (str trials " variant" (when (> trials 1) "s") " tried on these dates (" trials_any_range " on any)")
                    (str "probability the Sharpe is above zero: " (fmt-pct (some-> psr (* 100)))
                         "; after deflating for the variants tried: " (fmt-pct (some-> dsr (* 100)))
                         (dsr-verdict dsr))))
@@ -886,9 +886,9 @@
                   [:b {:class (signed-class (get-in best [:metrics :total_return_pct]))}
                    (fmt-pct (get-in best [:metrics :total_return_pct]))]
                   ", max drawdown " (fmt-pct (get-in best [:metrics :max_drawdown_pct]))]
-                 (when-let [{:keys [trials dsr expected_max_sharpe]} selection]
+                 (when-let [{:keys [trials trials_any_range dsr expected_max_sharpe]} selection]
                    [:p.hint
-                    (str trials " variants tried on this data. Picking the best of " trials
+                    (str trials " variants tried on these dates (" trials_any_range " on any). Picking the best of " trials
                          " variants with no edge at all would show a Sharpe of about "
                          (fmt-num (when (and expected_max_sharpe ppy) (* expected_max_sharpe (Math/sqrt ppy))))
                          "; probability the best one's edge is real after deflating for that: "

@@ -9,6 +9,7 @@
 
   Tool handlers are thin wrappers over the same service functions as the HTTP API."
   (:require [assetman.platform.backtests :as backtests]
+            [assetman.platform.build :as build]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
             [assetman.platform.ingest :as ingest]
@@ -28,7 +29,8 @@
             [malli.util :as mu])
   (:import (java.io BufferedReader Writer)))
 
-(def server-info {:name "assetman" :title "assetman backtesting platform" :version "0.1.0"})
+(def server-info {:name "assetman" :title "assetman backtesting platform"
+                  :version (build/full-version build/version build/commit)})
 
 (def protocol-versions
   "Newest first; we answer with the client's version when we support it."
@@ -64,6 +66,16 @@ candidates.")
       (update :result #(some-> % (select-keys [:metrics :stats :assets :bias])))
       (cond-> (nil? (:result run)) (dissoc :result))))
 
+(defn- run-row
+  "Registry row → one row of a run list: the parts of its spec that tell runs apart."
+  [{:keys [spec] :as run}]
+  (-> run
+      (dissoc :worker :data :spec)
+      (assoc :start (:start spec) :end (:end spec) :params (:params spec)
+             :walk_forward (boolean (:walk_forward spec))
+             :holdout (boolean (:holdout spec))
+             :offline (boolean (:offline spec)))))
+
 (defn- symbols-arg [{:keys [symbol symbols]}]
   (vec (or (not-empty symbols) (when symbol [symbol]))))
 
@@ -90,7 +102,8 @@ candidates.")
     :description (str "Run a strategy over one ticker or a portfolio of tickers (shared cash, optional "
                       "weights and periodic rebalancing) and return headline metrics, the stats table "
                       "a per-asset breakdown, bias checks (lookahead, warmup, coverage, survivorship) and "
-                      "a selection report (deflated Sharpe over every variant tried on this data). "
+                      "a selection report (deflated Sharpe over every variant tried on this data and these exact "
+                      "dates; trials_any_range counts the variants over all dates). "
                       "Use `universe` for point-in-time membership. "
                       "Returns the stored result if an identical run "
                       "exists. If the run doesn't finish within wait_seconds, the status is "
@@ -137,10 +150,15 @@ candidates.")
 
    {:name "list_backtests"
     :title "List backtests"
-    :description "Past runs (deduplicated), most recently requested first, with headline metrics."
-    :inputSchema (input-schema schemas/RunFilters)
+    :description (str "Past runs (deduplicated), newest first, with dates, params, headline metrics and the "
+                      "walk_forward / holdout / offline flags (such runs aren't trials of ordinary ones). "
+                      "When next_cursor is set there are more: pass it as `cursor` with the same filters.")
+    :inputSchema (input-schema
+                  (mu/merge schemas/RunFilters
+                            [:map [:cursor {:optional true :description "next_cursor of the previous page"}
+                                   :string]]))
     :annotations {:readOnlyHint true}
-    :handler (fn [sys args] {:runs (mapv #(dissoc % :worker :data :spec) (backtests/list-runs sys args))})}
+    :handler (fn [sys args] (update (backtests/page-runs sys args) :runs (partial mapv run-row)))}
 
    {:name "run_sweep"
     :title "Run parameter sweep"
@@ -170,8 +188,10 @@ candidates.")
     :title "Run walk-forward analysis"
     :description (str "Per fold: sweep `grid` on a train window, pick the best cell by select_by, run it on "
                       "the next test window. Returns the stitched out-of-sample metrics, in-sample vs "
-                      "out-of-sample Sharpe, each fold's pick and the current pick (last fold, trained on the "
-                      "latest window). If not finished within wait_seconds, poll get_walk_forward.")
+                      "out-of-sample Sharpe, fold_counts (test folds by outcome; quote these rather than "
+                      "counting folds), each fold's pick and the current pick (last fold, trained on the "
+                      "latest window). Its selection report counts walk-forwards, not backtests (see scope). "
+                      "If not finished within wait_seconds, poll get_walk_forward.")
     :inputSchema (input-schema
                   (mu/merge (mu/merge schemas/WalkForwardRequest symbol-shorthand)
                             [:map [:wait_seconds {:optional true :description "How long to wait (default 300)"}

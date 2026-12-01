@@ -5,6 +5,7 @@
   Handlers are thin: all behavior lives in the service namespaces (backtests, etl,
   catalog) so the CLI, web UI and MCP server share it."
   (:require [assetman.platform.backtests :as backtests]
+            [assetman.platform.build :as build]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
             [assetman.platform.ingest :as ingest]
@@ -65,11 +66,12 @@
 (defn routes [{:keys [catalog] :as sys}]
   [["/openapi.json"
     {:get {:no-doc true
-           :openapi {:info {:title "assetman API" :version "0.1.0"
+           :openapi {:info {:title "assetman API" :version build/version
                             :description "Backtesting and market-data platform."}}
            :handler (openapi/create-openapi-handler)}}]
    ["/api"
-    ["/health" {:get {:summary "Liveness" :handler (fn [_] (ok {:status "ok"}))}}]
+    ["/health" {:get {:summary "Liveness, and the version and git commit that is running"
+                     :handler (fn [_] (ok (assoc build/info :status "ok")))}}]
 
     ["/strategies"
      {:get {:summary "Strategies the engine can run, with parameter defaults"

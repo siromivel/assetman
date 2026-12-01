@@ -166,9 +166,9 @@ Run `platform <command> --help` for options.")
     (when (seq (:excluded_missing_data survivorship))
       (println (str "excluded, no data: " (str/join ", " (:excluded_missing_data survivorship)))))
     (some->> (:note survivorship) (println "survivorship:"))
-    (when-let [{:keys [trials psr dsr]} selection]
-      (println (format "selection: %d variant(s) tried on this data; P(Sharpe>0)=%.2f, deflated=%.2f"
-                       trials (double (or psr 0)) (double (or dsr 0)))))))
+    (when-let [{:keys [trials trials_any_range psr dsr]} selection]
+      (println (format "selection: %d variant(s) tried on these dates (%d on any); P(Sharpe>0)=%.2f, deflated=%.2f"
+                       trials trials_any_range (double (or psr 0)) (double (or dsr 0)))))))
 
 (defn- parse-series [s]
   (let [[source interval symbol] (some-> s (str/split #"/" 3))]
@@ -248,10 +248,12 @@ Run `platform <command> --help` for options.")
 
 (defn- fmt [x] (cond (nil? x) "–" (integer? x) (str x) (number? x) (format "%.2f" (double x)) :else (str x)))
 
-(defn- print-selection [{:keys [trials psr dsr expected_max_sharpe trials-label]} ppy]
+(defn- print-selection [{:keys [trials trials_any_range psr dsr expected_max_sharpe trials-label]} ppy]
   (when trials
-    (println (format "selection: %d %s(s) tried on this data; P(Sharpe>0)=%.2f, deflated=%.2f%s"
-                     trials (or trials-label "variant") (double (or psr 0)) (double (or dsr 0))
+    (println (format "selection: %d %s(s) tried on %s; P(Sharpe>0)=%.2f, deflated=%.2f%s"
+                     trials (or trials-label "variant")
+                     (if trials_any_range (str "these dates (" trials_any_range " on any)") "this data")
+                     (double (or psr 0)) (double (or dsr 0))
                      (if (and expected_max_sharpe ppy)
                        (format " (best of %d lucky variants would show Sharpe ~%.2f)"
                                trials (* expected_max_sharpe (Math/sqrt ppy)))
@@ -306,7 +308,7 @@ Run `platform <command> --help` for options.")
                   :best_sharpe (fmt (get-in best [:metrics :sharpe])) :last_requested_at last_requested_at}))
         0)))
 
-(defn- print-walk-forward [{:keys [id config folds status error metrics in_sample efficiency selection spec]}]
+(defn- print-walk-forward [{:keys [id config folds status error metrics in_sample efficiency selection spec fold_counts]}]
   (println (str "walk-forward " id " · " (:strategy spec) " " (str/join "," (:symbols spec)) " " (:interval spec)
                 " · train " (:train config) (when (:anchored config) " (anchored)") ", test " (:test config)
                 ", pick by " (:select_by config) " · " (:start config) " → " (:end config) " · " status
@@ -318,6 +320,13 @@ Run `platform <command> --help` for options.")
                      :is_sharpe (fmt (get-in pick [:metrics :sharpe]))
                      :oos_sharpe (fmt (:sharpe test_metrics)) :oos_return_pct (fmt (:total_return_pct test_metrics))
                      :status (or test_status sweep_status)}))
+  (when fold_counts
+    (println)
+    (println (str (:folds fold_counts) " folds, " (:test_folds fold_counts) " with a test window: "
+                  (str/join ", " (for [k [:positive :negative :flat :no_trade :no_pick :unfinished]
+                                       :let [n (k fold_counts)]
+                                       :when (or (pos? n) (#{:positive :negative} k))]
+                                   (str n " " (str/replace (name k) "_" "-")))))))
   (when metrics
     (println)
     (println (str "out-of-sample: return " (fmt (:total_return_pct metrics)) "% (buy & hold "

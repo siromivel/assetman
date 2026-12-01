@@ -87,7 +87,7 @@ The framework enforces these protections itself, so individual strategies can't 
 | Lookahead | Every run re-evaluates the strategy on data cut off at 4 points and refuses the result if any earlier decision changes, so `shift(-1)`, centred windows and full-sample normalization are caught. Fills happen at the next bar's open. Higher intervals are visible only after their bars close. Bars still forming (today, this week) are excluded. |
 | Warmup | `warmup()` bars before the start are loaded, plus a **settle period** (about a year of bars, at most 5,000) so stateful strategies (held from an entry until an exit, like crossovers or RSI bands) start in the position they'd really be in rather than flat. Each run checks whether its decisions depend on history before the declared warmup and whether half the settle period already gives the same answer; if not, it's flagged. The run's id fingerprints exactly the bars read. Insufficient history is flagged. |
 | Survivorship | Each asset trades only on its own bars; there is no inner join that silently drops dates. An asset whose data ends early is sold at its last close. **Point-in-time universes** (`universe` instead of `symbols`) only hold a ticker while it was a member. Tickers with no data fail the run unless `missing_data=exclude`, and exclusions are reported. Hand-picked ticker lists carry a survivorship note. |
-| Selection (data snooping) | Each result reports the variants of the same strategy tried on the same tickers and data (from the registry), plus the **probabilistic** and **deflated Sharpe ratio** (Bailey & López de Prado), which account for return skew, fat tails, sample length and the number of variants tried. Every cell of a [sweep](#sweeps-and-the-lockbox) counts. |
+| Selection (data snooping) | Each result reports the variants of the same strategy tried on the same tickers, data and exact dates (from the registry; reruns of one spec count once, synthetic runs never mix with real ones), plus the **probabilistic** and **deflated Sharpe ratio** (Bailey & López de Prado), which account for return skew, fat tails, sample length and the number of variants tried. Every cell of a [sweep](#sweeps-and-the-lockbox) counts. `selection.scope` says what was counted. Shifted date ranges don't count as each other's trials, so `trials_any_range` reports the variants over all dates (it isn't used in the deflation). |
 | Overfitting to the sample | A **lockbox** reserves the most recent data as a holdout that research runs can't read. A chosen configuration is evaluated on it once; every evaluation is recorded and numbered, because only the first is a clean out-of-sample test. |
 
 Results carry these as `bias` (engine), `selection` and `holdout` (platform). The web UI shows them in
@@ -145,11 +145,15 @@ mise run platform -- walkforward ma_crossover SPY --start 2005-01-01 \
 - The result shows out-of-sample return and Sharpe, the mean in-sample Sharpe of the picks
   and how much of it survived, every fold's pick (stable picks are a good sign), and a
   deflated Sharpe over the walk-forwards tried on the same data.
+- `fold_counts` counts the folds, the ones with a test window, and how those came out:
+  `positive`, `negative`, `flat`, `no_trade`, `no_pick` (no train cell had the selection
+  metric, so nothing was tested) and `unfinished`. The outcomes add up to `test_folds`.
 - The last fold has no test window: it trains on the most recent data, and its pick is the
   configuration you'd trade now and the one to evaluate on the lockbox.
 - Each train window is an ordinary sweep (linked, with its heatmap) and each test window an
-  ordinary backtest marked `walk_forward`. Test runs don't count as variants tried, since
-  nothing was chosen on their data.
+  ordinary backtest marked `walk_forward`. Test runs don't count as variants tried and have
+  no `selection` report, since nothing was chosen on their data. The walk-forward's own
+  report counts walk-forwards, over any dates.
 - It runs in the background. Submitting the same request again resumes an interrupted
   analysis, since finished runs are reused. At most 40 folds and 5,000 backtests.
 - Web: fill in train/test under "Parameter sweep" on the backtest form. API:
@@ -311,9 +315,10 @@ localhost and refuses state-changing requests from other web origins (CSRF / DNS
 
 | Method | Path                      | Purpose                                                |
 | ------ | ------------------------- | ------------------------------------------------------ |
+| GET    | `/api/health`             | liveness, version and the git commit that is running   |
 | GET    | `/api/strategies`         | strategies + params with defaults                      |
 | POST   | `/api/backtests`          | submit; 202 + link while running, `wait` (s) to block  |
-| GET    | `/api/backtests`          | past runs (deduplicated); filter strategy/symbol/status |
+| GET    | `/api/backtests`          | past runs (deduplicated); filter strategy/symbol/status and exact start/end dates (`none` = open) |
 | GET    | `/api/backtests/{id}`     | one run + result (`?result=false` for metadata only, `?points=N` to thin the equity curve) |
 | POST   | `/api/backtests/{id}/holdout` | evaluate a research run on the lockbox (recorded)  |
 | POST   | `/api/sweeps`             | run a grid (`grid: {"fast": [5, 10], ...}`); `wait` to block |
@@ -339,11 +344,12 @@ curl -s localhost:8080/api/backtests -H 'Content-Type: application/json' \
 ### MCP
 
 Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and thinned equity),
-`list_backtests`, `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
+`list_backtests` (date filters; newest first, paged with `cursor`), `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
 `get_universe`, `set_universe`, `list_series` (with refresh state), `ingest`, `refresh_data`,
 `list_dead_letters`,
 `retry_dead_letters`. Run results include the bias, selection and holdout reports. The
 server's instructions tell agents to evaluate on the holdout once, at the end.
+`serverInfo.version` carries the git commit that is running (`0.1.0+3f5487f1a2b3`).
 Same services as the API, so runs started by an agent show up in the web UI and vice versa.
 
 - **stdio** (the client launches it): `mise run platform -- mcp`. For Claude Code:

@@ -9,9 +9,12 @@
     N unskilled trials, using the variance of Sharpe ratios across the trials
     actually run (Bailey & López de Prado, 2014).
 
-  Sharpe ratios here are per bar (not annualized), as the formulas require. Trials
-  are the registry's finished runs of the same strategy on the same tickers,
-  interval and source: every parameter set, date range or weighting you tried."
+  Sharpe ratios here are per bar (not annualized), as the formulas require. A run's
+  trials are the registry's finished runs of the same strategy on the same tickers,
+  interval, source and dates: every parameter set or weighting you tried over that
+  range, each counted once however often it was rerun. A report's :scope says what
+  was counted; for runs :trials_any_range counts the variants over all dates (not
+  used in the deflation), so trying many ranges stays visible."
   (:require [assetman.platform.catalog :as catalog]))
 
 (def ^:private euler-gamma 0.5772156649015329)
@@ -92,9 +95,23 @@
        :dsr (psr obs sr0)})))
 
 (defn for-run
-  "Selection report for a finished registry row (nil if its metrics predate the
-  return moments)."
+  "Selection report for a finished research run's registry row, over the variants
+  tried on the same dates. Nil if its metrics predate the return moments, and for
+  holdout evaluations and walk-forward test runs: their params were chosen without
+  seeing their data, so there is nothing to deflate."
   [catalog-ds {:keys [spec metrics]}]
-  (when (:sr_period metrics)
-    (let [family (catalog/backtest-family catalog-ds (select-keys spec [:strategy :symbols :interval :source]))]
-      (report metrics (map #(get-in % [:metrics :sr_period]) family)))))
+  (when (and (:sr_period metrics) (not (:holdout spec)) (not (:walk_forward spec)))
+    (let [sr #(get-in % [:metrics :sr_period])
+          ;; the run stands for its own spec, even when a newer rerun exists
+          others (remove #(= spec (:spec %)) (catalog/backtest-family catalog-ds spec))]
+      (assoc (report metrics (cons (:sr_period metrics) (map sr others)))
+             :trials_any_range (count (keep sr (catalog/backtest-family-any-range catalog-ds spec)))
+             :scope {:counted "backtests" :dates "same" :start (:start spec) :end (:end spec)}))))
+
+(defn for-walk-forward
+  "Selection report for a finished walk-forward's stitched `metrics`: its trials are
+  walk-forwards (not backtests), of the same strategy on the same tickers, interval
+  and source over any dates."
+  [catalog-ds wf metrics]
+  (some-> (report metrics (map #(get-in % [:metrics :sr_period]) (catalog/walk-forward-family catalog-ds wf)))
+          (assoc :scope {:counted "walk_forwards" :dates "any"})))
