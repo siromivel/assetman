@@ -9,6 +9,7 @@
 
   Tool handlers are thin wrappers over the same service functions as the HTTP API."
   (:require [assetman.platform.backtests :as backtests]
+            [assetman.platform.build :as build]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
             [assetman.platform.ingest :as ingest]
@@ -28,7 +29,8 @@
             [malli.util :as mu])
   (:import (java.io BufferedReader Writer)))
 
-(def server-info {:name "assetman" :title "assetman backtesting platform" :version "0.1.0"})
+(def server-info {:name "assetman" :title "assetman backtesting platform"
+                  :version (build/full-version build/version build/commit)})
 
 (def protocol-versions
   "Newest first; we answer with the client's version when we support it."

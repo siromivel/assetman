@@ -315,6 +315,7 @@ localhost and refuses state-changing requests from other web origins (CSRF / DNS
 
 | Method | Path                      | Purpose                                                |
 | ------ | ------------------------- | ------------------------------------------------------ |
+| GET    | `/api/health`             | liveness, version and the git commit that is running   |
 | GET    | `/api/strategies`         | strategies + params with defaults                      |
 | POST   | `/api/backtests`          | submit; 202 + link while running, `wait` (s) to block  |
 | GET    | `/api/backtests`          | past runs (deduplicated); filter strategy/symbol/status and exact start/end dates (`none` = open) |
@@ -348,6 +349,7 @@ Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and th
 `list_dead_letters`,
 `retry_dead_letters`. Run results include the bias, selection and holdout reports. The
 server's instructions tell agents to evaluate on the holdout once, at the end.
+`serverInfo.version` carries the git commit that is running (`0.1.0+3f5487f1a2b3`).
 Same services as the API, so runs started by an agent show up in the web UI and vice versa.
 
 - **stdio** (the client launches it): `mise run platform -- mcp`. For Claude Code:

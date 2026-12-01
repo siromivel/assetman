@@ -1,7 +1,11 @@
 # syntax=docker/dockerfile:1
 # assetman: the Clojure platform with the Python/vectorbt engine embedded via libpython-clj.
 #
-#   docker build -t assetman:$(git rev-parse --short HEAD) .
+#   docker build -t assetman:$(git rev-parse --short HEAD) \
+#     --build-arg ASSETMAN_COMMIT=$(git rev-parse HEAD) .
+#
+# The build context has no .git, so without ASSETMAN_COMMIT the server reports its commit
+# as "unknown" (MCP serverInfo.version, GET /api/health).
 #
 # Runs `serve` by default. Any other CLI subcommand works as the container's arguments,
 # e.g. `docker compose exec assetman assetman lockbox show`.
@@ -63,6 +67,10 @@ ENV JAVA_HOME=/opt/java/openjdk \
     NUMBA_CACHE_DIR=/tmp/numba \
     MPLCONFIGDIR=/tmp/matplotlib \
     PYTHONDONTWRITEBYTECODE=1
+
+# Last, so that a new commit alone doesn't invalidate the layers above.
+ARG ASSETMAN_COMMIT=""
+ENV ASSETMAN_COMMIT=${ASSETMAN_COMMIT}
 
 # libpython-clj (dtype-next) writes generated JNA classes to ./classes at startup, so
 # /app/platform/classes must be writable (a tmpfs when the root filesystem is read-only).
