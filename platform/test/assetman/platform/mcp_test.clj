@@ -22,6 +22,9 @@
       (is (= "2025-06-18" (get-in (rpc sys 1 "initialize" {:protocolVersion "2025-06-18"}) [:result :protocolVersion])))
       (is (= (first mcp/protocol-versions)
              (get-in (rpc sys 1 "initialize" {:protocolVersion "1999-01-01"}) [:result :protocolVersion]))))
+    (testing "the version names the build"
+      (is (re-matches #"0\.1\.0\+([0-9a-f]{7,12}(-dirty)?|unknown)"
+                      (get-in (rpc sys 1 "initialize" {}) [:result :serverInfo :version]))))
     (is (nil? (mcp/handle sys {:jsonrpc "2.0" :method "notifications/initialized"})))
     (is (= {} (:result (rpc sys 2 "ping" nil))))
     (is (= -32601 (get-in (rpc sys 3 "nope" nil) [:error :code])))
