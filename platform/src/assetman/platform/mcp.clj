@@ -90,7 +90,8 @@ candidates.")
     :description (str "Run a strategy over one ticker or a portfolio of tickers (shared cash, optional "
                       "weights and periodic rebalancing) and return headline metrics, the stats table "
                       "a per-asset breakdown, bias checks (lookahead, warmup, coverage, survivorship) and "
-                      "a selection report (deflated Sharpe over every variant tried on this data). "
+                      "a selection report (deflated Sharpe over every variant tried on this data and these exact "
+                      "dates; trials_any_range counts the variants over all dates). "
                       "Use `universe` for point-in-time membership. "
                       "Returns the stored result if an identical run "
                       "exists. If the run doesn't finish within wait_seconds, the status is "
@@ -171,7 +172,8 @@ candidates.")
     :description (str "Per fold: sweep `grid` on a train window, pick the best cell by select_by, run it on "
                       "the next test window. Returns the stitched out-of-sample metrics, in-sample vs "
                       "out-of-sample Sharpe, each fold's pick and the current pick (last fold, trained on the "
-                      "latest window). If not finished within wait_seconds, poll get_walk_forward.")
+                      "latest window). Its selection report counts walk-forwards, not backtests (see scope). "
+                      "If not finished within wait_seconds, poll get_walk_forward.")
     :inputSchema (input-schema
                   (mu/merge (mu/merge schemas/WalkForwardRequest symbol-shorthand)
                             [:map [:wait_seconds {:optional true :description "How long to wait (default 300)"}

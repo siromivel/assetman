@@ -4,6 +4,7 @@
             [assetman.platform.lockbox :as lockbox]
             [assetman.platform.stub-engine :as stub]
             [assetman.platform.test-util :refer [seeded-system with-temp-dirs]]
+            [assetman.platform.sweeps :as sweeps]
             [assetman.platform.walkforward :as wf]
             [clojure.test :refer [deftest is testing use-fixtures]])
   (:import (java.time LocalDate)))
@@ -79,14 +80,35 @@
       (is (number? (get-in r [:metrics :total_return_pct])))
       (is (= 4 (get-in r [:metrics :n_obs])))
       (is (contains? r :selection) "nil here: flat stub curves have no Sharpe to deflate"))
-    (testing "test runs aren't variants; train cells are"
-      (is (= 10 (count (catalog/backtest-family (:catalog sys) {:strategy "ma_crossover" :symbols ["SPY"]
-                                                                :interval "1d" :source "yahoo"})))))
+    (testing "test runs aren't variants and have no selection report; train cells count on their own window only"
+      (let [family {:strategy "ma_crossover" :symbols ["SPY"] :interval "1d" :source "yahoo"}]
+        (is (= 10 (count (catalog/backtest-family-any-range (:catalog sys) family))))
+        (doseq [{[t0 t1] :train :keys [test_run pick]} (:folds r)]
+          (is (= 2 (count (catalog/backtest-family (:catalog sys) (assoc family
+                                                                         :start (str t0 "T00:00:00")
+                                                                         :end (str t1 "T00:00:00"))))))
+          (is (= 2 (get-in (bt/get-run sys (:run pick)) [:selection :trials])))
+          (when test_run
+            (let [t (bt/get-run sys test_run)]
+              (is (contains? t :selection))
+              (is (nil? (:selection t))))))))
     (testing "resubmitting returns the same analysis without new runs"
       (let [n (count (:calls @state))]
         (is (= (:id r) (:id (wf/submit! sys req {:wait-ms 20000}))))
         (is (= n (count (:calls @state))))))
     (is (= [(:id r)] (map :id (wf/list-walk-forwards sys {}))))))
+
+(deftest walk-forwards-leave-full-range-sweeps-alone
+  (let [sys (seeded-system)
+        sweep {:strategy "ma_crossover" :symbols ["SPY"] :grid {:fast [5 10 15]}
+               :start "2024-01-01" :end "2024-01-31"}
+        sw (sweeps/submit! sys sweep {:wait-ms 20000})
+        stats #(dissoc (:selection (:best %)) :trials_any_range)]
+    (is (= 3 (get-in sw [:best :selection :trials])))
+    (is (= "done" (:status (wf/submit! sys (assoc req :start "2024-01-01" :end "2024-01-31") {:wait-ms 20000}))))
+    (let [again (sweeps/get-sweep sys (:id sw))]
+      (is (= (stats sw) (stats again)) "same trials and dsr")
+      (is (= 13 (get-in again [:best :selection :trials_any_range])) "3 cells + 5 train windows of 2"))))
 
 (deftest systems-do-not-share-drivers
   (let [latch (promise)

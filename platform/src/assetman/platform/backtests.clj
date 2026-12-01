@@ -419,14 +419,13 @@
 (defn get-run
   "Registry row, plus the stored result when `result?` and the run is done.
   `max-points` thins the equity curve (see downsample-equity). Done runs carry
-  :selection, the selection-bias report over every variant tried on the same data,
-  and :holdout, the run's relation to the lockbox."
+  :selection, the selection-bias report over every variant tried on the same data and
+  dates (nil for holdout and walk-forward test runs), and :holdout, the run's relation to the lockbox."
   ([sys id] (get-run sys id {}))
   ([{:keys [catalog data-dir] :as sys} id {:keys [result? max-points]}]
    (when-let [row (catalog/backtest catalog id)]
      (cond-> row
-       (= "done" (:status row)) (assoc :selection (when-not (get-in row [:spec :holdout])
-                                                    (selection/for-run catalog row))
+       (= "done" (:status row)) (assoc :selection (selection/for-run catalog row)
                                        :holdout (holdout-report sys row))
        (and result? (= "done" (:status row)))
        (assoc :result (cond-> (read-result data-dir id)

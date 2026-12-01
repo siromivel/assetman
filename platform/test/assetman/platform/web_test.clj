@@ -99,7 +99,7 @@
                          page)))]
           (is (str/includes? page "<table aria-label=\"Sharpe by fast and slow\" class=\"heatmap\">"))
           (is (str/includes? page "Best by Sharpe"))
-          (is (str/includes? page "variants tried on this data"))
+          (is (str/includes? page "variants tried on these dates"))
           (is (str/includes? page "Evaluate on holdout"))
           (is (= 4 (count (re-seq #"data-tip=" page))))
           (testing "edit & re-run carries the grid"
