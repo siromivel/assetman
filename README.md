@@ -145,6 +145,9 @@ mise run platform -- walkforward ma_crossover SPY --start 2005-01-01 \
 - The result shows out-of-sample return and Sharpe, the mean in-sample Sharpe of the picks
   and how much of it survived, every fold's pick (stable picks are a good sign), and a
   deflated Sharpe over the walk-forwards tried on the same data.
+- `fold_counts` counts the folds, the ones with a test window, and how those came out:
+  `positive`, `negative`, `flat`, `no_trade`, `no_pick` (no train cell had the selection
+  metric, so nothing was tested) and `unfinished`. The outcomes add up to `test_folds`.
 - The last fold has no test window: it trains on the most recent data, and its pick is the
   configuration you'd trade now and the one to evaluate on the lockbox.
 - Each train window is an ordinary sweep (linked, with its heatmap) and each test window an

@@ -171,7 +171,8 @@ candidates.")
     :title "Run walk-forward analysis"
     :description (str "Per fold: sweep `grid` on a train window, pick the best cell by select_by, run it on "
                       "the next test window. Returns the stitched out-of-sample metrics, in-sample vs "
-                      "out-of-sample Sharpe, each fold's pick and the current pick (last fold, trained on the "
+                      "out-of-sample Sharpe, fold_counts (test folds by outcome; quote these rather than "
+                      "counting folds), each fold's pick and the current pick (last fold, trained on the "
                       "latest window). Its selection report counts walk-forwards, not backtests (see scope). "
                       "If not finished within wait_seconds, poll get_walk_forward.")
     :inputSchema (input-schema
