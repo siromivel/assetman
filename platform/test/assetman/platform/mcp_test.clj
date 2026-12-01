@@ -55,6 +55,38 @@
         (is (true? (:isError r)))
         (is (str/includes? (get-in r [:content 0 :text]) "unknown params"))))))
 
+(deftest listing-backtests
+  (let [sys (seeded-system)
+        run #(call-tool sys "run_backtest" (merge {:strategy "ma_crossover" :symbol "SPY"} %))
+        page #(:structuredContent (call-tool sys "list_backtests" %))]
+    (doseq [f [1 2 3 4 5]] (run {:params {:fast f} :start "2024-01-01" :end "2024-01-20"}))
+    (run {:params {:fast 1}})
+    (run {:params {:fast 1} :offline true})
+    (testing "pages cover every run once, even when one is requested again in between"
+      (let [p1 (page {:limit 3})
+            _ (run {:params {:fast 1} :start "2024-01-01" :end "2024-01-20"})
+            p2 (page {:limit 3 :cursor (:next_cursor p1)})
+            p3 (page {:limit 3 :cursor (:next_cursor p2)})
+            ids (mapcat #(map :id (:runs %)) [p1 p2 p3])]
+        (is (= [3 3 1] (map (comp count :runs) [p1 p2 p3])))
+        (is (nil? (:next_cursor p3)))
+        (is (= 7 (count (distinct ids))))))
+    (testing "an exactly full last page has no next cursor"
+      (is (nil? (:next_cursor (page {:limit 7})))))
+    (testing "date filters match the stored dates"
+      (is (= 5 (count (:runs (page {:start "2024-01-01" :end "2024-01-20T00:00:00Z"})))))
+      (is (= 2 (count (:runs (page {:start "none" :end "none"})))))
+      (is (empty? (:runs (page {:start "2024-01-02"})))))
+    (testing "rows carry what tells runs apart"
+      (let [rows (:runs (page {:end "2024-01-20"}))]
+        (is (= #{1 2 3 4 5} (set (map #(get-in % [:params :fast]) rows))))
+        (is (= [["2024-01-01T00:00:00" "2024-01-20T00:00:00" false false false]]
+               (distinct (map (juxt :start :end :walk_forward :holdout :offline) rows))))
+        (is (= [true] (distinct (map :offline (take 1 (:runs (page {})))))))))
+    (testing "bad cursors and dates are tool errors"
+      (doseq [bad [{:cursor "nope"} {:cursor "a~"} {:start "someday"}]]
+        (is (true? (:isError (call-tool sys "list_backtests" bad))) (pr-str bad))))))
+
 (deftest stdio-transport
   (let [sys (seeded-system)
         in (str (json/write-value-as-string {:jsonrpc "2.0" :id 1 :method "initialize"

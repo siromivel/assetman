@@ -64,6 +64,16 @@ candidates.")
       (update :result #(some-> % (select-keys [:metrics :stats :assets :bias])))
       (cond-> (nil? (:result run)) (dissoc :result))))
 
+(defn- run-row
+  "Registry row → one row of a run list: the parts of its spec that tell runs apart."
+  [{:keys [spec] :as run}]
+  (-> run
+      (dissoc :worker :data :spec)
+      (assoc :start (:start spec) :end (:end spec) :params (:params spec)
+             :walk_forward (boolean (:walk_forward spec))
+             :holdout (boolean (:holdout spec))
+             :offline (boolean (:offline spec)))))
+
 (defn- symbols-arg [{:keys [symbol symbols]}]
   (vec (or (not-empty symbols) (when symbol [symbol]))))
 
@@ -138,10 +148,15 @@ candidates.")
 
    {:name "list_backtests"
     :title "List backtests"
-    :description "Past runs (deduplicated), most recently requested first, with headline metrics."
-    :inputSchema (input-schema schemas/RunFilters)
+    :description (str "Past runs (deduplicated), newest first, with dates, params, headline metrics and the "
+                      "walk_forward / holdout / offline flags (such runs aren't trials of ordinary ones). "
+                      "When next_cursor is set there are more: pass it as `cursor` with the same filters.")
+    :inputSchema (input-schema
+                  (mu/merge schemas/RunFilters
+                            [:map [:cursor {:optional true :description "next_cursor of the previous page"}
+                                   :string]]))
     :annotations {:readOnlyHint true}
-    :handler (fn [sys args] {:runs (mapv #(dissoc % :worker :data :spec) (backtests/list-runs sys args))})}
+    :handler (fn [sys args] (update (backtests/page-runs sys args) :runs (partial mapv run-row)))}
 
    {:name "run_sweep"
     :title "Run parameter sweep"
