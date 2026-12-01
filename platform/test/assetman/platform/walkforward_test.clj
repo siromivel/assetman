@@ -88,6 +88,18 @@
         (is (= n (count (:calls @state))))))
     (is (= [(:id r)] (map :id (wf/list-walk-forwards sys {}))))))
 
+(deftest systems-do-not-share-drivers
+  (let [latch (promise)
+        a (seeded-system (doto (stub/new-state) (swap! assoc :latch latch)))
+        b (seeded-system)]
+    (try
+      (let [wf-a (wf/submit! a req {})
+            wf-b (wf/submit! b req {:wait-ms 10000})]
+        (is (= (:id wf-a) (:id wf-b)))
+        (is (= "done" (:status wf-b)) "runs although the other system's identical analysis is in flight"))
+      (finally (deliver latch true)))
+    (is (= "done" (:status (wf/submit! a req {:wait-ms 20000}))))))
+
 (deftest walk-forward-respects-the-lockbox-and-validates
   (let [sys (seeded-system)]
     (lockbox/reserve! sys "2024-01-21" {})
