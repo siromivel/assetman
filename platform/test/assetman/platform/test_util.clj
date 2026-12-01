@@ -3,7 +3,9 @@
             [assetman.platform.store :as store]
             [assetman.platform.stub-engine :as stub]
             [assetman.platform.system :as system]
+            [assetman.platform.walkforward :as walkforward]
             [clojure.java.io :as io]
+            [clojure.tools.logging :as log]
             [jsonista.core :as json])
   (:import (java.time LocalDate)
            (java.nio.file Files)
@@ -19,17 +21,34 @@
   (swap! *resources* update k conj v)
   v)
 
-(defn- stop-workers!
-  "Let a system's workers finish what is queued, so none of them writes to its data
-  dir later. Not shutdownNow: a dropped job would stay in the process-wide in-flight
-  maps, and a later test submitting the same job would wait on it forever."
-  [{:keys [executor ingest-executor]}]
-  (doseq [^ExecutorService ex [executor ingest-executor]]
-    (.shutdown ex)
-    (.awaitTermination ex 10 TimeUnit/SECONDS)))
+(defn- stop-executor! [label ^ExecutorService ex]
+  (.shutdown ex)
+  (when-not (.awaitTermination ex 10 TimeUnit/SECONDS)
+    (log/warn (str label " still busy after the test; interrupting it"))
+    (.shutdownNow ex)
+    (when-not (.awaitTermination ex 5 TimeUnit/SECONDS)
+      (log/warn (str label " ignored the interrupt; it may write to its data dir after it is deleted")))))
+
+(defn- cleanup!
+  "Run every step even if some throw, so one failure can't skip the rest (or replace
+  the test's own exception)."
+  [steps]
+  (doseq [step steps]
+    (try (step) (catch Throwable e (log/warn e "test cleanup failed")))))
+
+(defn- stop-system!
+  "Let a system's background work finish, so none of it writes to the data dir
+  later. Walk-forwards first: they queue backtests on the executor."
+  [{:keys [data-dir executor ingest-executor] :as sys}]
+  (cleanup! [#(when-not (walkforward/await-drivers sys 10000)
+                (log/warn (str "walk-forward still running after the test in " data-dir)))
+             #(stop-executor! (str "backtest worker of " data-dir) executor)
+             #(stop-executor! (str "ingest worker of " data-dir) ingest-executor)]))
 
 (defn- delete-tree! [dir]
-  (run! #(io/delete-file % true) (reverse (file-seq (io/file dir)))))
+  (run! #(io/delete-file % true) (reverse (file-seq (io/file dir))))
+  (when (.exists (io/file dir))
+    (log/warn (str "could not delete " dir))))
 
 (defn with-temp-dirs
   "Fixture (:each): afterwards stops the systems and deletes the temp dirs the test opened."
@@ -38,8 +57,8 @@
     (try (f)
          (finally
            (let [{:keys [dirs systems]} @*resources*]
-             (run! stop-workers! systems)
-             (run! delete-tree! dirs))))))
+             (cleanup! (concat (map (fn [sys] #(stop-system! sys)) systems)
+                               (map (fn [dir] #(delete-tree! dir)) dirs))))))))
 
 (defn temp-dir
   "A fresh directory, deleted after the test (see with-temp-dirs)."
