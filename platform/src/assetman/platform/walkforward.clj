@@ -218,6 +218,14 @@
                                                                          :error (or (ex-message e) (str (class e)))}))
                              (finally (.remove ^ConcurrentHashMap drivers k)))))))
 
+(defn await-drivers
+  "Wait for the system's running walk-forwards to finish, at most `wait-ms` in
+  total. Returns whether none is left running."
+  [{:keys [data-dir]} wait-ms]
+  (let [running (for [[[dir _] fut] drivers :when (= dir data-dir)] {:future fut})]
+    (jobs/await-all running wait-ms)
+    (every? #(future-done? (:future %)) running)))
+
 ;; ── API ─────────────────────────────────────────────────────────────────────
 
 (defn get-walk-forward

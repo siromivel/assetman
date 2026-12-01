@@ -144,7 +144,8 @@
 
 (defn start!
   "Check for due series every `period-ms` (default a minute) while the refresh
-  setting is enabled. Returns a function that stops the scheduler."
+  setting is enabled. Returns a function that stops the scheduler, letting a check
+  in progress finish (at most 10 s; returns whether it did)."
   ([sys] (start! sys {}))
   ([sys {:keys [period-ms] :or {period-ms 60000}}]
    (let [ex ^ScheduledExecutorService (jobs/scheduler "refresh-scheduler")
@@ -155,4 +156,6 @@
                     (log/info (str "refresh: queued " (count queued) " series")))
                   (catch Throwable e (log/warn e "refresh tick failed"))))]
      (.scheduleWithFixedDelay ex ^Runnable tick 5000 (long period-ms) TimeUnit/MILLISECONDS)
-     (fn [] (.shutdownNow ex)))))
+     (fn []
+       (.shutdown ex)
+       (.awaitTermination ex 10 TimeUnit/SECONDS)))))
