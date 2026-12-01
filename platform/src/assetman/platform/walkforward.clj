@@ -261,8 +261,7 @@
                 :in_sample {:mean_sharpe (when (seq is-sharpes) (/ (reduce + is-sharpes) (count is-sharpes)))}
                 :efficiency (let [m (when (seq is-sharpes) (/ (reduce + is-sharpes) (count is-sharpes)))]
                               (when (and m (pos? m) (:sharpe oos)) (/ (:sharpe oos) m)))
-                :selection (selection/report oos (map #(get-in % [:metrics :sr_period])
-                                                      (catalog/walk-forward-family catalog wf)))))))))
+                :selection (selection/for-walk-forward catalog wf oos)))))))
 
 (defn list-walk-forwards [{:keys [catalog]} opts]
   (mapv #(dissoc % :worker :folds) (catalog/walk-forwards catalog opts)))
