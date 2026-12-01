@@ -54,6 +54,12 @@
    [:strategy {:optional true} :string]
    [:symbol {:optional true} :string]
    [:status {:optional true} [:enum "queued" "running" "done" "failed"]]
+   [:start {:optional true
+            :description "Only runs with exactly this start date (YYYY-MM-DD or ISO instant); \"none\" = runs without one"}
+    :string]
+   [:end {:optional true
+          :description "Only runs with exactly this (exclusive) end date; \"none\" = runs without one"}
+    :string]
    [:limit {:optional true} [:int {:min 1 :max 500}]]])
 
 (def UniverseMember

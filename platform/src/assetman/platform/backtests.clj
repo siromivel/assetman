@@ -456,12 +456,44 @@
     (assoc (get-run sys (:id l) {:result? result? :max-points max-points})
            :cached? (:cached? l))))
 
+(defn- date-filter
+  "A run-list date as stored in specs; \"none\" selects runs without one."
+  [x]
+  (when-not (= "none" x) (canonical-time x)))
+
+(defn- catalog-filters [filters]
+  (cond-> filters
+    (:symbol filters) (update :symbol #(second (parse-symbol nil %)))
+    (some? (:start filters)) (update :start date-filter)
+    (nil? (:start filters)) (dissoc :start)
+    (some? (:end filters)) (update :end date-filter)
+    (nil? (:end filters)) (dissoc :end)))
+
 (defn list-runs
   "Registry rows, most recently requested first. :symbol matches the ticker in any
-  source and any portfolio containing it."
+  source and any portfolio containing it; :start / :end match the run's exact dates
+  (\"none\": runs without one)."
   [{:keys [catalog]} filters]
-  (catalog/backtests catalog (cond-> filters
-                               (:symbol filters) (update :symbol #(second (parse-symbol nil %))))))
+  (catalog/backtests catalog (catalog-filters filters)))
+
+(defn- parse-cursor [s]
+  (let [[created-at id :as parts] (str/split s #"~" -1)]
+    (when-not (and (= 2 (count parts)) (not-any? str/blank? [created-at id]))
+      (throw (bad-request (str "invalid cursor " (pr-str s) "; pass a next_cursor from an earlier page") {})))
+    parts))
+
+(defn page-runs
+  "One page of registry rows, newest created first: {:runs [..] :next_cursor s}, with
+  next_cursor nil on the last page. Filters as for list-runs, plus :limit (default 50)
+  and :cursor (a previous page's next_cursor, with the same filters)."
+  [{:keys [catalog]} {:keys [limit cursor] :or {limit 50} :as filters}]
+  (let [rows (catalog/backtests-page catalog (cond-> (assoc (catalog-filters (dissoc filters :cursor))
+                                                            :limit (inc limit))
+                                               cursor (assoc :after (parse-cursor cursor))))
+        page (vec (take limit rows))
+        {:keys [created_at id]} (peek page)]
+    {:runs page
+     :next_cursor (when (> (count rows) limit) (str created_at "~" id))}))
 
 (defn strategies [{:keys [engine]}]
   (engine/strategies engine))

@@ -317,7 +317,7 @@ localhost and refuses state-changing requests from other web origins (CSRF / DNS
 | ------ | ------------------------- | ------------------------------------------------------ |
 | GET    | `/api/strategies`         | strategies + params with defaults                      |
 | POST   | `/api/backtests`          | submit; 202 + link while running, `wait` (s) to block  |
-| GET    | `/api/backtests`          | past runs (deduplicated); filter strategy/symbol/status |
+| GET    | `/api/backtests`          | past runs (deduplicated); filter strategy/symbol/status and exact start/end dates (`none` = open) |
 | GET    | `/api/backtests/{id}`     | one run + result (`?result=false` for metadata only, `?points=N` to thin the equity curve) |
 | POST   | `/api/backtests/{id}/holdout` | evaluate a research run on the lockbox (recorded)  |
 | POST   | `/api/sweeps`             | run a grid (`grid: {"fast": [5, 10], ...}`); `wait` to block |
@@ -343,7 +343,7 @@ curl -s localhost:8080/api/backtests -H 'Content-Type: application/json' \
 ### MCP
 
 Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and thinned equity),
-`list_backtests`, `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
+`list_backtests` (date filters; newest first, paged with `cursor`), `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
 `get_universe`, `set_universe`, `list_series` (with refresh state), `ingest`, `refresh_data`,
 `list_dead_letters`,
 `retry_dead_letters`. Run results include the bias, selection and holdout reports. The

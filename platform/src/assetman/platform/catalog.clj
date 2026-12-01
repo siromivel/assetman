@@ -239,19 +239,38 @@
 (defn backtest [ds id]
   (decode-backtest (jdbc/execute-one! ds ["SELECT * FROM backtests WHERE id=?" id] opts)))
 
+(defn- backtest-clauses
+  "WHERE clauses [sql & args] for backtest filters (see backtests)."
+  [{:keys [strategy symbol status start end] :as filters}]
+  (cond-> []
+    strategy (conj ["strategy = ?" strategy])
+    symbol (conj ["EXISTS (SELECT 1 FROM json_each(symbols) WHERE value = ? OR value LIKE ('%:' || ?))"
+                  symbol symbol])
+    status (conj ["status = ?" status])
+    (contains? filters :start) (conj ["json_extract(spec, '$.start') IS ?" start])
+    (contains? filters :end) (conj ["json_extract(spec, '$.end') IS ?" end])))
+
 (defn backtests
   "Most recently requested first. Filters: :strategy :symbol (matches portfolios
-  containing it, with or without a source prefix) :status :limit."
-  [ds {:keys [strategy symbol status limit] :or {limit 50}}]
-  (let [clauses (cond-> []
-                  strategy (conj ["strategy = ?" strategy])
-                  symbol (conj ["EXISTS (SELECT 1 FROM json_each(symbols) WHERE value = ? OR value LIKE ('%:' || ?))"
-                                symbol symbol])
-                  status (conj ["status = ?" status]))
-        where (when (seq clauses) (str " WHERE " (str/join " AND " (map first clauses))))]
+  containing it, with or without a source prefix) :status :limit, and :start / :end
+  (the spec's exact dates; nil matches runs without one)."
+  [ds {:keys [limit] :or {limit 50} :as filters}]
+  (let [clauses (backtest-clauses filters)]
     (mapv decode-backtest
-          (jdbc/execute! ds (into [(str "SELECT * FROM backtests" where
+          (jdbc/execute! ds (into [(str "SELECT * FROM backtests" (where clauses)
                                         " ORDER BY last_requested_at DESC LIMIT ?")]
+                                  (concat (mapcat rest clauses) [limit])) opts))))
+
+(defn backtests-page
+  "Newest created first, an order that repeated requests don't change, so it can be
+  paged. Filters as for backtests, plus :after [created_at id] of the previous page's
+  last row."
+  [ds {:keys [limit after] :or {limit 50} :as filters}]
+  (let [clauses (cond-> (backtest-clauses filters)
+                  after (conj (into ["(created_at, id) < (?, ?)"] after)))]
+    (mapv decode-backtest
+          (jdbc/execute! ds (into [(str "SELECT * FROM backtests" (where clauses)
+                                        " ORDER BY created_at DESC, id DESC LIMIT ?")]
                                   (concat (mapcat rest clauses) [limit])) opts))))
 
 ;; $.offline is absent or false for runs on stored data
