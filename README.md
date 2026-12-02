@@ -1,7 +1,21 @@
 # assetman
 
-Portfolio / asset management platform: strategy research, simulation and backtesting.
-See [`docs/assetman-spec-v0.md`](docs/assetman-spec-v0.md) for goals.
+Portfolio / asset management platform for LLM agents: strategy research, simulation and
+backtesting. See [`docs/assetman-spec-v0.md`](docs/assetman-spec-v0.md) for goals.
+
+## Agent-first
+
+assetman is built to be used by agents and watched by people.
+
+- **MCP is the primary interface.** New capabilities land in the [MCP server](#mcp) first.
+  Tool names, schemas, descriptions, results and errors are designed for what lets an LLM use
+  them correctly: structured, self-describing output that states its own caveats (every run
+  carries its bias, selection and holdout reports), and errors that say what to change.
+- **Humans observe.** The web UI, HTTP API and CLI run on the same services as the MCP server,
+  so everything an agent runs, tries and sees is visible and auditable. They're maintained, but
+  they exist to watch and check agent work.
+- **Agents win ties.** When what's best for an agent and what's most comfortable for a person
+  conflict, assetman takes the agent's side.
 
 ## Architecture
 
@@ -292,7 +306,7 @@ the HTTP API and the MCP server all share it.
   holds Python's GIL, so more workers wouldn't help. Concurrent identical requests share
   one execution. Failed runs, and runs whose owning process died, run again on resubmit.
 
-## Web UI, HTTP API and MCP
+## MCP, HTTP API and web UI
 
 `mise run platform -- serve [--port 8080]` starts one server on 127.0.0.1 with:
 
@@ -319,6 +333,24 @@ localhost by default and:
 The Docker image binds `0.0.0.0` inside the container, so publish the port on loopback only
 unless you mean to expose an unauthenticated server to your network:
 `docker run -p 127.0.0.1:8080:8080 …`.
+
+### MCP
+
+Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and thinned equity),
+`list_backtests` (date filters; newest first, paged with `cursor`), `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
+`get_universe`, `set_universe`, `list_series` (with refresh state), `ingest`, `refresh_data`,
+`list_dead_letters`,
+`retry_dead_letters`. Run results include the bias, selection and holdout reports. The
+server's instructions tell agents to evaluate on the holdout once, at the end.
+`serverInfo.version` carries the git commit that is running (`0.1.0+3f5487f1a2b3`).
+Same services as the API, so runs started by an agent show up in the web UI and vice versa.
+
+- **stdio** (the client launches it): `mise run platform -- mcp`. For Claude Code:
+  ```sh
+  claude mcp add assetman -- mise -C /path/to/assetman run platform -- mcp
+  ```
+- **HTTP** (against a running `serve`): `http://127.0.0.1:8080/mcp`, e.g.
+  `claude mcp add --transport http assetman http://127.0.0.1:8080/mcp`.
 
 ### HTTP API
 
@@ -349,24 +381,6 @@ unless you mean to expose an unauthenticated server to your network:
 curl -s localhost:8080/api/backtests -H 'Content-Type: application/json' \
   -d '{"strategy":"ma_crossover","symbols":["SPY"],"start":"2018-01-01","params":{"fast":10},"wait":60}'
 ```
-
-### MCP
-
-Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and thinned equity),
-`list_backtests` (date filters; newest first, paged with `cursor`), `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
-`get_universe`, `set_universe`, `list_series` (with refresh state), `ingest`, `refresh_data`,
-`list_dead_letters`,
-`retry_dead_letters`. Run results include the bias, selection and holdout reports. The
-server's instructions tell agents to evaluate on the holdout once, at the end.
-`serverInfo.version` carries the git commit that is running (`0.1.0+3f5487f1a2b3`).
-Same services as the API, so runs started by an agent show up in the web UI and vice versa.
-
-- **stdio** (the client launches it): `mise run platform -- mcp`. For Claude Code:
-  ```sh
-  claude mcp add assetman -- mise -C /path/to/assetman run platform -- mcp
-  ```
-- **HTTP** (against a running `serve`): `http://127.0.0.1:8080/mcp`, e.g.
-  `claude mcp add --transport http assetman http://127.0.0.1:8080/mcp`.
 
 [vectorbt]: https://vectorbt.dev
 [libpython-clj]: https://github.com/clj-python/libpython-clj
