@@ -440,3 +440,12 @@ docs/                   specs
 notebooks/              research
 data/                   market-data store + catalog (git-ignored)
 ```
+
+## License
+
+assetman is licensed under the [Apache License 2.0](LICENSE).
+
+Its backtesting engine depends on [vectorbt], which is licensed under Apache 2.0 with the
+[Commons Clause](https://commonsclause.com/): you may not sell software whose value derives
+substantially from vectorbt. That restriction belongs to vectorbt, not to assetman's own code,
+but it applies to anyone who distributes or sells assetman together with vectorbt.
