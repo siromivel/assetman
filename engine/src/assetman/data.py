@@ -26,7 +26,13 @@ def data_dir(override: str | os.PathLike | None = None) -> Path:
 
 
 def encode_segment(s: str) -> str:
-    """Path-safe symbol. Must match store.clj/encode-segment."""
+    """Path-safe symbol. Must match store.clj/encode-segment.
+
+    A symbol of only dots (".", "..") is fully encoded so it can't name the
+    current or parent directory.
+    """
+    if s and set(s) == {"."}:
+        return "%2E" * len(s)
     return "".join(chr(b) if chr(b) in _SAFE else f"%{b:02X}" for b in s.encode("utf-8"))
 
 

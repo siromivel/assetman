@@ -21,14 +21,17 @@
 
 (defn encode-segment
   "Path-safe symbol: keeps [A-Za-z0-9._-], percent-encodes UTF-8 bytes of the rest.
-  Must match engine/src/assetman/data.py:encode_segment."
+  A symbol of only dots (\".\", \"..\") is fully encoded so it can't name the
+  current or parent directory. Must match engine/src/assetman/data.py:encode_segment."
   [^String s]
-  (apply str (for [b (.getBytes s StandardCharsets/UTF_8)
-                   :let [c (char (bit-and b 0xff))]]
-               (if (or (<= (int \a) (int c) (int \z)) (<= (int \A) (int c) (int \Z))
-                       (<= (int \0) (int c) (int \9)) (#{\. \_ \-} c))
-                 c
-                 (format "%%%02X" (bit-and b 0xff))))))
+  (if (re-matches #"\.+" s)
+    (str/join (repeat (count s) "%2E"))
+    (apply str (for [b (.getBytes s StandardCharsets/UTF_8)
+                     :let [c (char (bit-and b 0xff))]]
+                 (if (or (<= (int \a) (int c) (int \z)) (<= (int \A) (int c) (int \Z))
+                         (<= (int \0) (int c) (int \9)) (#{\. \_ \-} c))
+                   c
+                   (format "%%%02X" (bit-and b 0xff)))))))
 
 (defn series-dir ^File [data-dir {:keys [source interval symbol]}]
   (io/file data-dir "bars" source interval (encode-segment symbol)))

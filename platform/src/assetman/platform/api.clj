@@ -320,11 +320,43 @@
 (defn- origin-host [origin]
   (try (.getHost (java.net.URI. origin)) (catch Exception _ nil)))
 
+(defn- request-host
+  "Host header without its port: \"localhost\", \"10.0.0.5\", \"[::1]\"."
+  [req]
+  (some-> (get-in req [:headers "host"]) str/lower-case (str/replace #":\d+$" "")))
+
+(defn- trusted-host?
+  "True for names a DNS-rebinding page can't put in the Host header: loopback
+  names and IP literals (a rebinding page's Host is always its own domain name)."
+  [allowed host]
+  (or (nil? host)
+      (local-host? host)
+      (str/ends-with? host ".localhost")
+      (some? (re-matches #"\d{1,3}(\.\d{1,3}){3}" host))
+      (str/starts-with? host "[")
+      (contains? allowed host)))
+
+(defn wrap-host-check
+  "Refuse every request whose Host header names a domain we weren't told to
+  serve. Without auth this is what stops DNS rebinding: evil.example re-resolves
+  to 127.0.0.1, so its page's requests reach us with Origin and Host both
+  evil.example, which the Origin check alone lets through. Requests by IP or
+  localhost always pass; serve under other names with --allowed-host."
+  [handler allowed-hosts]
+  (let [allowed (into #{} (map str/lower-case) allowed-hosts)]
+    (fn [req]
+      (let [host (request-host req)]
+        (if (trusted-host? allowed host)
+          (handler req)
+          {:status 403 :headers {"Content-Type" "application/json"}
+           :body (str "{\"error\":\"host not allowed: " (str/replace host #"[^a-z0-9.\-]" "")
+                      " (start the server with --allowed-host to serve under this name)\"}")})))))
+
 (defn wrap-origin-check
   "Reject state-changing requests (and all MCP traffic) whose Origin is a foreign
   site: the server has no auth, so this stops other web pages from driving it
-  through the browser (CSRF / DNS rebinding). Same-origin and localhost pass;
-  requests without an Origin (curl, MCP clients, the CLI) pass."
+  through the browser (CSRF). Same-origin and localhost pass; requests without an
+  Origin (curl, MCP clients, the CLI) pass. DNS rebinding is wrap-host-check's job."
   [handler]
   (fn [{:keys [request-method headers uri] :as req}]
     (let [origin (get headers "origin")
@@ -337,7 +369,7 @@
          :body "{\"error\":\"cross-origin request refused\"}"}
         (handler req)))))
 
-(defn handler [sys]
+(defn- app-handler [sys]
   (wrap-origin-check
    (ring/ring-handler
    (ring/router
@@ -360,14 +392,23 @@
      {:not-found (constantly {:status 404 :headers {"Content-Type" "application/json"}
                               :body "{\"error\":\"not found\"}"})})))))
 
+(defn handler
+  "The Ring app. `allowed-hosts`: extra Host names to serve under besides
+  localhost and IP addresses (see wrap-host-check)."
+  ([sys] (handler sys nil))
+  ([sys {:keys [allowed-hosts]}]
+   (wrap-host-check (app-handler sys) allowed-hosts)))
+
 (defn start!
   "Start Jetty and (unless `refresh?` is false) the scheduled data refresh.
   Returns the server (call .stop on it)."
-  [sys {:keys [port host join? refresh?] :or {port 8080 host "127.0.0.1" join? false refresh? true}}]
+  [sys {:keys [port host join? refresh? allowed-hosts]
+        :or {port 8080 host "127.0.0.1" join? false refresh? true}}]
   (log/info "warming up engine…")
   (backtests/strategies sys)
   (when refresh?
     (log/info "scheduled data refresh on (checks every minute; turn off on the Data page or with --no-refresh)")
     (refresh/start! sys))
   (log/info (str "assetman on http://" host ":" port "  (UI: /  API docs: /api-docs  MCP: /mcp)"))
-  (jetty/run-jetty (handler sys) {:port port :host host :join? join?}))
+  (jetty/run-jetty (handler sys {:allowed-hosts (cons host allowed-hosts)})
+                   {:port port :host host :join? join?}))

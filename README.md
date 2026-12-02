@@ -309,7 +309,16 @@ the HTTP API and the MCP server all share it.
 
 The UI is server-rendered (hiccup) and works without JavaScript. `resources/public/app.js`
 only adds the equity chart and form conveniences. There is no auth, so the server binds to
-localhost and refuses state-changing requests from other web origins (CSRF / DNS rebinding).
+localhost by default and:
+
+- refuses state-changing requests (and all MCP traffic) from other web origins (CSRF);
+- refuses any request whose `Host` header is a domain it wasn't told about, which is what
+  stops DNS rebinding. `localhost` and IP addresses always work; to reach it under a name,
+  pass `--allowed-host assetman.lan` (repeatable).
+
+The Docker image binds `0.0.0.0` inside the container, so publish the port on loopback only
+unless you mean to expose an unauthenticated server to your network:
+`docker run -p 127.0.0.1:8080:8080 …`.
 
 ### HTTP API
 
