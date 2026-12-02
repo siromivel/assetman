@@ -9,7 +9,8 @@
 ;; Same vectors as engine/tests/test_data.py — keep in sync.
 (deftest encode-segment-matches-engine
   (doseq [[sym enc] {"SPY" "SPY" "BTC-USD" "BTC-USD" "^GSPC" "%5EGSPC"
-                     "EURUSD=X" "EURUSD%3DX" "BRK.B" "BRK.B" "a/b c" "a%2Fb%20c"}]
+                     "EURUSD=X" "EURUSD%3DX" "BRK.B" "BRK.B" "a/b c" "a%2Fb%20c"
+                     "." "%2E" ".." "%2E%2E" "..." "%2E%2E%2E" "A..B" "A..B"}]
     (is (= enc (store/encode-segment sym)) sym)))
 
 (defn- bar [ts close]

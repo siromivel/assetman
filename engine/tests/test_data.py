@@ -14,6 +14,10 @@ ENCODING_CASES = {
     "EURUSD=X": "EURUSD%3DX",
     "BRK.B": "BRK.B",
     "a/b c": "a%2Fb%20c",
+    ".": "%2E",
+    "..": "%2E%2E",
+    "...": "%2E%2E%2E",
+    "A..B": "A..B",
 }
 
 

@@ -61,6 +61,8 @@ Run `platform <command> --help` for options.")
   {"ingest" (conj series-opts [nil "--force" "Re-fetch the full range instead of only gaps"])
    "serve" [["-p" "--port PORT" "Port" :default 8080 :parse-fn parse-long]
             [nil "--host HOST" "Bind address" :default "127.0.0.1"]
+            [nil "--allowed-host NAME" "Also serve requests addressed to this host name (repeatable; localhost and IPs always work)"
+             :id :allowed-hosts :multi true :default [] :update-fn conj]
             [nil "--no-refresh" "Don't run the scheduled data refresh in this process"]]
    "refresh" [[nil "--all" "now: every stored series, not just stale ones"]]
    "series" []

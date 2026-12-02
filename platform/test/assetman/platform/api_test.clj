@@ -72,6 +72,28 @@
       (is (= 200 (:status (app (-> (mock/request :get "/api/strategies")
                                    (mock/header "origin" "https://evil.example")))))))))
 
+(deftest rebinding-hosts-refused
+  (let [sys (seeded-system)
+        get-as (fn [app host & [origin]]
+                 (:status (app (cond-> (mock/header (mock/request :get "/api/strategies") "host" host)
+                                 origin (mock/header "origin" origin)))))
+        app (api/handler sys)]
+    (testing "a rebound domain is refused even when Origin matches Host"
+      (is (= 403 (get-as app "evil.example:8080" "http://evil.example:8080")))
+      (is (= 403 (:status (app (-> (mock/request :post "/mcp")
+                                   (mock/header "host" "evil.example")
+                                   (mock/header "origin" "http://evil.example")))))))
+    (testing "loopback names and IP literals pass"
+      (doseq [h ["localhost" "localhost:8080" "LOCALHOST" "app.localhost:8080" "127.0.0.1:8080"
+                 "192.168.1.20:8080" "[::1]:8080"]]
+        (is (= 200 (get-as app h)) h)))
+    (testing "a domain that merely starts with an IP is still a domain"
+      (is (= 403 (get-as app "127.0.0.1.evil.example"))))
+    (testing "--allowed-host names pass"
+      (let [app (api/handler sys {:allowed-hosts ["Assetman.Lan"]})]
+        (is (= 200 (get-as app "assetman.lan:8080")))
+        (is (= 403 (get-as app "evil.example")))))))
+
 (deftest equity-downsampling
   (let [app (app)
         id (get-in (call app (mock/json-body (mock/request :post "/api/backtests")
