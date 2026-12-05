@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 
 from assetman.strategies.buy_and_hold import BuyAndHold
+from assetman.strategies.confluence import Confluence
 from assetman.strategies.divergence import DivergenceStrategy
 from assetman.strategies.donchian import DonchianBreakout
 from assetman.strategies.ma_crossover import MACrossover, ma_crossover, ma_crossover_sweep
@@ -47,6 +48,7 @@ def load_plugins() -> list[str]:
 
 __all__ = [
     "BuyAndHold",
+    "Confluence",
     "DivergenceStrategy",
     "DonchianBreakout",
     "MACrossover",

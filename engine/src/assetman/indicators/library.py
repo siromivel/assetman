@@ -12,7 +12,7 @@ from assetman.strategy import Data, Param
 
 # Exponential smoothing never fully forgets its seed; this many windows of
 # history make the seed's influence negligible.
-_EMA_SETTLE = 3
+EMA_SETTLE = 3
 
 
 def _ema(x: pd.DataFrame, span: int) -> pd.DataFrame:
@@ -35,7 +35,7 @@ class _MACDParams(Indicator, abstract=True):
             )
 
     def warmup(self) -> int:
-        return self.slow * _EMA_SETTLE + self.signal
+        return self.slow * EMA_SETTLE + self.signal
 
 
 class MACD(_MACDParams):
@@ -44,7 +44,7 @@ class MACD(_MACDParams):
     name = "macd"
 
     def warmup(self) -> int:
-        return self.slow * _EMA_SETTLE
+        return self.slow * EMA_SETTLE
 
     def compute(self, data: Data) -> pd.DataFrame:
         return _macd_line(data.close, self.fast, self.slow)
