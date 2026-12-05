@@ -8,7 +8,7 @@ from typing import Any
 
 import pandas as pd
 
-from assetman.indicators.library import _EMA_SETTLE, CCI, OBV, RSI, MACDHist, Stochastic
+from assetman.indicators.library import CCI, EMA_SETTLE, OBV, RSI, MACDHist, Stochastic
 from assetman.strategies.base import moving_average, position_from_signals
 from assetman.strategy import Data, Param, Strategy, declared_params
 
@@ -28,7 +28,7 @@ class Rule:
 
 def _ma_warmup(window: int, kind: str) -> int:
     # An EMA never fully forgets its seed; give it a few windows, as the library does.
-    return window * _EMA_SETTLE if kind == "ema" else window
+    return window * EMA_SETTLE if kind == "ema" else window
 
 
 def _above_below(a: pd.DataFrame, b: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
