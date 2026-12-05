@@ -395,6 +395,11 @@ mise run sync
 | `mise run clj:repl`    | nREPL with CIDER middleware (`dev/user.clj`)         |
 | `mise run lab`         | JupyterLab in `notebooks/`                           |
 
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `lint`, `py:test` and
+`clj:test` through these same tasks on every push to `master` and every pull request, with
+`UV_LOCKED=1` so a stale `uv.lock` fails. It also builds the Docker image and checks that it
+serves `/api/health` and lists strategies through the embedded engine.
+
 Examples:
 
 ```sh
