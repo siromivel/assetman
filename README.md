@@ -78,7 +78,10 @@ class MACrossover(Strategy):
   `obv` and `donchian`, each with its own flat params (`rsi_buy`, `trend_window`, …). So
   `{"rules": "rsi,macd", "require": "trend", "enter_min": 2}` is a sweepable spec, and every
   combination tried counts toward the one strategy's deflated Sharpe. Settings of unlisted
-  rules are ignored, so sweeping them collapses into one cell.
+  rules are ignored, so sweeping them collapses into one cell. When a bar has enough votes both
+  ways, the position doesn't change. Mixing rule types makes that common: `rsi`, `stoch` and
+  `cci` call a dip bullish (oversold) while the trend-following rules call it bearish. To buy
+  dips in an uptrend, put `trend` in `require` rather than letting it vote.
 - **Your own strategies:** put `*.py` files in a directory listed in `$ASSETMAN_STRATEGY_PATH`.
   They are imported at startup and included in the engine's code version, so editing one
   produces new run ids.

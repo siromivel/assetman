@@ -142,6 +142,11 @@ class Confluence(Strategy):
     moving average), donchian (close above the prior donchian_entry bars' highest
     high / below the prior donchian_exit bars' lowest low). Settings of rules that
     aren't listed have no effect.
+
+    When a bar has enough votes both ways, the position doesn't change. Mixing rule
+    types makes that common: rsi, stoch and cci call a dip bullish (oversold) while
+    the trend-following rules call it bearish. To buy dips in an uptrend, put trend
+    in `require` rather than letting it vote.
     """
 
     name = "confluence"
