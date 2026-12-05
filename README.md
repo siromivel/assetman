@@ -70,7 +70,15 @@ class MACrossover(Strategy):
   `data.extra("trend")`, then bring the result back with `data.align(frame, "trend")`. That
   only exposes bars that have already closed.
 - **Built in:** `buy_and_hold`, `ma_crossover`, `donchian_breakout`, `rsi_reversion` (with an
-  optional higher-interval trend filter) and `momentum_rotation` (allocation).
+  optional higher-interval trend filter), `divergence`, `confluence` and `momentum_rotation`
+  (allocation).
+- **Combining indicators:** `confluence` goes long when at least `enter_min` of the rules listed
+  in `rules` are bullish and every rule in `require` is too. It goes flat when at least
+  `exit_min` are bearish. The rules are `trend`, `ma_cross`, `rsi`, `macd`, `stoch`, `cci`,
+  `obv` and `donchian`, each with its own flat params (`rsi_buy`, `trend_window`, …). So
+  `{"rules": "rsi,macd", "require": "trend", "enter_min": 2}` is a sweepable spec, and every
+  combination tried counts toward the one strategy's deflated Sharpe. Settings of unlisted
+  rules are ignored, so sweeping them collapses into one cell.
 - **Your own strategies:** put `*.py` files in a directory listed in `$ASSETMAN_STRATEGY_PATH`.
   They are imported at startup and included in the engine's code version, so editing one
   produces new run ids.
