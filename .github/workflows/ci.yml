@@ -77,10 +77,16 @@ jobs:
           docker run -d --name assetman -p 8080:8080 assetman:ci \
             serve --host 0.0.0.0 --port 8080 --no-refresh
           trap 'docker logs assetman' EXIT
+          # Quiet while the JVM starts: until then the port resets connections.
+          health=
           for _ in $(seq 60); do
-            health=$(curl -fsS http://127.0.0.1:8080/api/health) && break
+            health=$(curl -fs http://127.0.0.1:8080/api/health) && break
             sleep 3
           done
-          echo "health: ${health:?server didn't answer /api/health within 3 minutes}"
+          if [ -z "$health" ]; then
+            echo "server didn't answer /api/health within 3 minutes"
+            exit 1
+          fi
+          echo "health: $health"
           grep -qF "$COMMIT" <<<"$health" || { echo "health doesn't report $COMMIT"; exit 1; }
           curl -fsS http://127.0.0.1:8080/api/strategies | tee /dev/stderr | grep -q '"buy_and_hold"'
