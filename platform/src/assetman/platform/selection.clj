@@ -14,7 +14,13 @@
   interval, source and dates: every parameter set or weighting you tried over that
   range, each counted once however often it was rerun. A report's :scope says what
   was counted; for runs :trials_any_range counts the variants over all dates (not
-  used in the deflation), so trying many ranges stays visible."
+  used in the deflation), so trying many ranges stays visible.
+
+  :all_strategies repeats the report with every strategy's variants on the same data
+  as trials. Choosing the best of several strategies is a selection among all their
+  variants, so when more than one strategy was tried, that's the deflation to trust.
+  DSR tests the Sharpe against zero, not against holding the asset: for that, see a
+  run's alpha_t (its excess return over its benchmark exposure)."
   (:require [assetman.platform.catalog :as catalog]))
 
 (def ^:private euler-gamma 0.5772156649015329)
@@ -103,15 +109,22 @@
   (when (and (:sr_period metrics) (not (:holdout spec)) (not (:walk_forward spec)))
     (let [sr #(get-in % [:metrics :sr_period])
           ;; the run stands for its own spec, even when a newer rerun exists
-          others (remove #(= spec (:spec %)) (catalog/backtest-family catalog-ds spec))]
-      (assoc (report metrics (cons (:sr_period metrics) (map sr others)))
+          others #(remove (fn [r] (= spec (:spec r))) %)
+          scope {:counted "backtests" :dates "same" :start (:start spec) :end (:end spec)}
+          trials #(report metrics (cons (:sr_period metrics) (map sr (others %))))]
+      (assoc (trials (catalog/backtest-family catalog-ds spec))
              :trials_any_range (count (keep sr (catalog/backtest-family-any-range catalog-ds spec)))
-             :scope {:counted "backtests" :dates "same" :start (:start spec) :end (:end spec)}))))
+             :scope scope
+             :all_strategies (assoc (trials (catalog/backtest-family-all-strategies catalog-ds spec))
+                                    :scope (assoc scope :strategies "all"))))))
 
 (defn for-walk-forward
   "Selection report for a finished walk-forward's stitched `metrics`: its trials are
   walk-forwards (not backtests), of the same strategy on the same tickers, interval
   and source over any dates."
   [catalog-ds wf metrics]
-  (some-> (report metrics (map #(get-in % [:metrics :sr_period]) (catalog/walk-forward-family catalog-ds wf)))
-          (assoc :scope {:counted "walk_forwards" :dates "any"})))
+  (let [trials #(report metrics (map (fn [w] (get-in w [:metrics :sr_period])) (catalog/walk-forward-family catalog-ds %)))]
+    (some-> (trials wf)
+            (assoc :scope {:counted "walk_forwards" :dates "any"}
+                   :all_strategies (assoc (trials (assoc wf :strategy nil))
+                                          :scope {:counted "walk_forwards" :dates "any" :strategies "all"})))))

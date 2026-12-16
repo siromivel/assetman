@@ -277,19 +277,22 @@
 (def ^:private offline-matches "COALESCE(json_extract(spec, '$.offline'), 0) = ?")
 
 (defn- family-rows
-  "Finished research runs of the same strategy, tickers, interval, source and kind of
-  data (stored or synthetic), one per distinct spec, matching `extra` ([sql & args])
-  too. Repeats of a spec (after a data refresh or an engine change) are one variant:
-  the newest stands for it."
+  "Finished research runs of the same strategy (any strategy when :strategy is nil),
+  tickers, interval, source and kind of data (stored or synthetic), one per distinct
+  spec, matching `extra` ([sql & args]) too. Repeats of a spec (after a data refresh or
+  an engine change) are one variant: the newest stands for it."
   [ds {:keys [strategy symbols interval source offline]} [extra & args]]
-  (->> (jdbc/execute! ds (into [(str "SELECT id, metrics, spec FROM backtests
-                                      WHERE strategy=? AND symbols=? AND interval=? AND source=? AND status='done'
-                                        AND json_extract(spec, '$.holdout') IS NULL
-                                        AND json_extract(spec, '$.walk_forward') IS NULL
-                                        AND " offline-matches extra
-                                     " ORDER BY created_at, id")
-                                strategy (json/write-value-as-string symbols) interval source (if offline 1 0)]
-                               args) opts)
+  (->> (jdbc/execute! ds (-> [(str "SELECT id, metrics, spec FROM backtests
+                                    WHERE " (when strategy "strategy=? AND ")
+                                   "symbols=? AND interval=? AND source=? AND status='done'
+                                      AND json_extract(spec, '$.holdout') IS NULL
+                                      AND json_extract(spec, '$.walk_forward') IS NULL
+                                      AND " offline-matches extra
+                                   " ORDER BY created_at, id")]
+                             (into (when strategy [strategy]))
+                             (into [(json/write-value-as-string symbols) interval source (if offline 1 0)])
+                             (into args))
+                      opts)
        (map decode-backtest)
        (into {} (map (juxt :spec identity)))
        vals
@@ -310,6 +313,13 @@
   "Like backtest-family, over any dates (each range a variant was tried on counts)."
   [ds spec]
   (family-rows ds spec [""]))
+
+(defn backtest-family-all-strategies
+  "Like backtest-family, for every strategy: the variants of any strategy tried on the
+  same tickers, interval, source and dates. Picking the best of several strategies is a
+  selection among all their variants."
+  [ds spec]
+  (backtest-family ds (assoc spec :strategy nil)))
 
 ;; Runs by id (any order; missing ids are skipped).
 (defn backtests-by-id [ds ids]
@@ -398,14 +408,18 @@
                                      limit] opts)))
 
 (defn walk-forward-family
-  "Finished walk-forwards of the same strategy on the same tickers, interval, source
-  and kind of data (stored or synthetic), over any dates."
+  "Finished walk-forwards of the same strategy (any strategy when :strategy is nil) on
+  the same tickers, interval, source and kind of data (stored or synthetic), over any
+  dates."
   [ds {:keys [strategy symbols interval source spec]}]
-  (mapv decode-wf (jdbc/execute! ds [(str "SELECT id, metrics FROM walk_forwards
-                                           WHERE strategy=? AND symbols=? AND interval=? AND source=?
-                                             AND status='done' AND " offline-matches)
-                                     strategy (json/write-value-as-string symbols) interval source
-                                     (if (:offline spec) 1 0)] opts)))
+  (mapv decode-wf (jdbc/execute! ds (-> [(str "SELECT id, metrics FROM walk_forwards
+                                               WHERE " (when strategy "strategy=? AND ")
+                                              "symbols=? AND interval=? AND source=?
+                                                 AND status='done' AND " offline-matches)]
+                                        (into (when strategy [strategy]))
+                                        (into [(json/write-value-as-string symbols) interval source
+                                               (if (:offline spec) 1 0)]))
+                                 opts)))
 
 (defn put-walk-forward!
   "Insert a walk-forward (status running), or count another request for it."

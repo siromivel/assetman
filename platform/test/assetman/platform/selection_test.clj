@@ -48,6 +48,23 @@
       (bt/submit! sys {:strategy "ma_crossover" :symbols ["QQQ"]} {:wait-ms 5000})
       (is (= 3 (get-in (bt/get-run sys (:id a)) [:selection :trials]))))))
 
+(deftest all-strategies-counts-every-strategy-on-the-same-data
+  (let [sys (seeded-system)
+        run (fn [m] (bt/submit! sys (merge {:symbols ["SPY"]} m) {:wait-ms 5000}))
+        a (run {:strategy "ma_crossover" :params {:fast 10}})]
+    (run {:strategy "ma_crossover" :params {:fast 20}})
+    (run {:strategy "gated" :params {:use_x true :x 7}})
+    (run {:strategy "gated" :params {:use_x true :x 8}})
+    (testing "not other tickers or dates"
+      (run {:strategy "gated" :symbols ["QQQ"]})
+      (run {:strategy "gated" :start "2024-01-01" :end "2024-01-20"}))
+    (let [s (:selection (bt/get-run sys (:id a)))
+          all (:all_strategies s)]
+      (is (= 2 (:trials s)) "the strategy's own variants")
+      (is (= 4 (:trials all)) "every strategy's variants on the same tickers and dates")
+      (is (= {:counted "backtests" :dates "same" :start nil :end nil :strategies "all"} (:scope all)))
+      (is (< (:dsr all) (:psr all))))))
+
 (deftest families-are-per-date-range
   (let [sys (seeded-system)
         run (fn [m] (bt/submit! sys (merge {:strategy "ma_crossover" :symbols ["SPY"]} m) {:wait-ms 5000}))
@@ -97,4 +114,6 @@
         wf {:strategy "ma_crossover" :symbols ["SPY"] :interval "1d" :source "yahoo" :spec {:offline false}}]
     (is (= {:counted "walk_forwards" :dates "any"}
            (:scope (sel/for-walk-forward (:catalog sys) wf {:sr_period 0.05 :n_obs 1000}))))
+    (is (= {:counted "walk_forwards" :dates "any" :strategies "all"}
+           (get-in (sel/for-walk-forward (:catalog sys) wf {:sr_period 0.05 :n_obs 1000}) [:all_strategies :scope])))
     (is (nil? (sel/for-walk-forward (:catalog sys) wf {:sr_period nil})))))
