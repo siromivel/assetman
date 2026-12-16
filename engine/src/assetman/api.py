@@ -438,7 +438,8 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
                 "skew": float(rets.skew()) if len(rets) > 2 else None,
                 "kurtosis": float(rets.kurt()) + 3.0 if len(rets) > 3 else None,
                 "n_obs": int(len(rets)),
-            },
+            }
+            | vs_benchmark(rets, bench_pf.returns(), portfolio.periods_per_year(ri)),
             "stats": [{"name": k, "value": v} for k, v in stats.items()],
             "equity": {
                 "index": [ts.isoformat() for ts in equity.index],
@@ -450,6 +451,40 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
             "bias": _bias(spec, plans, lookahead, available, excluded, strat) | {"settle": settle},
         }
     )
+
+
+def vs_benchmark(rets, bench_rets, periods_per_year: float | None) -> dict[str, float | None]:
+    """The run's per-bar returns regressed on the benchmark's (buy & hold of the same
+    weights): `beta`, the intercept annualized in percent (`alpha_pct`), and its
+    t-statistic (`alpha_t`) with Newey-West standard errors (Bartlett kernel, lag
+    floor(4 (n/100)^(2/9)), no small-sample correction, as statsmodels' HAC), so
+    volatility clustering and autocorrelated returns don't inflate it. alpha_t near 0
+    says the run's excess over its market exposure is noise; it isn't deflated for the
+    variants tried (see the selection report). None with fewer than 30 bars or a flat
+    benchmark. The platform stitches walk-forwards with the same formula."""
+    none: dict[str, float | None] = {"beta": None, "alpha_pct": None, "alpha_t": None}
+    y = np.asarray(rets, dtype=float)
+    x = np.asarray(bench_rets, dtype=float)
+    ok = np.isfinite(x) & np.isfinite(y)
+    x, y = x[ok], y[ok]
+    n = len(y)
+    if n < 30 or not x.var() > 0:
+        return none
+    X = np.column_stack([np.ones(n), x])
+    inv = np.linalg.inv(X.T @ X)
+    b = inv @ X.T @ y
+    u = X * (y - X @ b)[:, None]
+    s = u.T @ u
+    lags = int(4 * (n / 100) ** (2 / 9))
+    for lag in range(1, lags + 1):
+        g = u[lag:].T @ u[:-lag]
+        s += (1 - lag / (lags + 1)) * (g + g.T)
+    var_alpha = (inv @ s @ inv)[0, 0]
+    return {
+        "beta": float(b[1]),
+        "alpha_pct": float(b[0] * periods_per_year * 100) if periods_per_year else None,
+        "alpha_t": float(b[0] / math.sqrt(var_alpha)) if var_alpha > 0 else None,
+    }
 
 
 def _sr(rets: pd.Series) -> float | None:

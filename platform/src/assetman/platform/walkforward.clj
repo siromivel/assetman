@@ -116,6 +116,42 @@
         (when (pos? down)
           (* (/ (reduce + rets) n down) (Math/sqrt ppy)))))))
 
+(defn vs-benchmark
+  "Per-bar returns regressed on the benchmark's: :beta, the intercept annualized in
+  percent (:alpha_pct) and its t-statistic (:alpha_t) with Newey-West standard errors
+  (Bartlett kernel, lag floor(4 (n/100)^(2/9)), no small-sample correction). The same
+  formula as the engine's vs_benchmark for a single run; nil values with fewer than 30
+  bars or a flat benchmark."
+  [rets bench-rets ppy]
+  (let [pairs (filterv (fn [[y x]] (and (Double/isFinite y) (Double/isFinite x)))
+                       (map (fn [y x] [(double y) (double x)]) rets bench-rets))
+        n (count pairs)
+        ys (mapv first pairs)
+        xs (mapv second pairs)
+        sx (reduce + xs)
+        sxx (reduce + (map #(* % %) xs))
+        det (- (* n sxx) (* sx sx))]
+    (if (or (< n 30) (not (pos? det)))
+      {:beta nil :alpha_pct nil :alpha_t nil}
+      (let [sy (reduce + ys)
+            sxy (reduce + (map * xs ys))
+            beta (/ (- (* n sxy) (* sx sy)) det)
+            alpha (/ (- sy (* beta sx)) n)
+            u0 (mapv (fn [x y] (- y alpha (* beta x))) xs ys) ; residuals: the scores for the intercept
+            u1 (mapv * u0 xs)                                   ; and for the slope
+            lag-sum (fn [a b lag] (reduce + (map * (subvec a lag) b)))
+            lags (long (Math/floor (* 4 (Math/pow (/ n 100.0) (/ 2.0 9)))))
+            s (fn [a b] (reduce + (lag-sum a b 0)
+                                (for [lag (range 1 (inc lags))]
+                                  (* (- 1.0 (/ lag (inc lags))) (+ (lag-sum a b lag) (lag-sum b a lag))))))
+            ;; first row of (X'X)^-1, X = [1 x]
+            i0 (/ sxx det)
+            i1 (/ (- sx) det)
+            var-alpha (+ (* i0 i0 (s u0 u0)) (* 2 i0 i1 (s u0 u1)) (* i1 i1 (s u1 u1)))]
+        {:beta beta
+         :alpha_pct (when ppy (* 100 alpha ppy))
+         :alpha_t (when (pos? var-alpha) (/ alpha (Math/sqrt var-alpha)))}))))
+
 (defn- max-drawdown-pct [values]
   (second (reduce (fn [[peak dd] v] (let [peak (max peak v)] [peak (max dd (* 100 (- 1 (/ v peak))))]))
                   [##-Inf 0.0] values)))
@@ -138,20 +174,24 @@
                 {:index [] :values [] :benchmark []}
                 results)
         rets (mapv (fn [a b] (- (/ b a) 1.0)) (cons init values) values)
+        bench-rets (mapv (fn [a b] (- (/ b a) 1.0)) (cons init benchmark) benchmark)
         {:keys [mean sd skew kurtosis]} (moments rets)
         ppys (keep #(get-in % [:metrics :periods_per_year]) results)
         ppy (when (seq ppys) (/ (reduce + ppys) (count ppys)))
         sr (when (and sd (pos? sd)) (/ mean sd))]
     {:equity {:index index :values values :benchmark benchmark}
-     :metrics {:total_return_pct (when (seq values) (* 100 (- (/ (peek values) init) 1)))
-               :benchmark_return_pct (when (seq benchmark) (* 100 (- (/ (peek benchmark) init) 1)))
-               :max_drawdown_pct (when (seq values) (max-drawdown-pct values))
-               :sharpe (when (and sr ppy) (* sr (Math/sqrt ppy)))
-               ;; from the stitched returns, so folds that never traded count as flat days
-               :sortino (sortino rets ppy)
-               :trades (reduce + (keep #(get-in % [:metrics :trades]) results))
-               :periods_per_year ppy
-               :sr_period sr :skew skew :kurtosis kurtosis :n_obs (count values)}}))
+     :metrics (merge
+               {:total_return_pct (when (seq values) (* 100 (- (/ (peek values) init) 1)))
+                :benchmark_return_pct (when (seq benchmark) (* 100 (- (/ (peek benchmark) init) 1)))
+                :max_drawdown_pct (when (seq values) (max-drawdown-pct values))
+                :sharpe (when (and sr ppy) (* sr (Math/sqrt ppy)))
+                ;; from the stitched returns, so folds that never traded count as flat days
+                :sortino (sortino rets ppy)
+                :trades (reduce + (keep #(get-in % [:metrics :trades]) results))
+                :periods_per_year ppy
+                :sr_period sr :skew skew :kurtosis kurtosis :n_obs (count values)}
+               ;; on the stitched benchmark's per-bar returns: bars spent in cash count as flat
+               (vs-benchmark rets bench-rets ppy))}))
 
 ;; ── orchestration ───────────────────────────────────────────────────────────
 

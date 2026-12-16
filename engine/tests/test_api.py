@@ -1,6 +1,7 @@
 import json
 import math
 
+import numpy as np
 import pytest
 
 from assetman.api import (
@@ -9,6 +10,7 @@ from assetman.api import (
     list_strategies,
     resolve_params,
     run_backtest,
+    vs_benchmark,
 )
 
 
@@ -43,6 +45,37 @@ def test_run_backtest_offline_is_json_safe():
         "vol_window": 20,
     }
     assert res["metrics"]["periods_per_year"] > 0
+    assert {"beta", "alpha_pct", "alpha_t"} <= set(res["metrics"])
+
+
+def _series(n):
+    t = np.arange(n)
+    x = 0.01 * np.sin(0.7 * t) + 0.004 * np.cos(1.3 * t + 0.5)
+    y = 0.0003 + 0.6 * x + 0.005 * np.sin(2.1 * t) * (1 + 0.5 * np.sin(0.05 * t))
+    return y, x
+
+
+@pytest.mark.parametrize(
+    ("n", "beta", "alpha_pct", "alpha_t"),
+    # statsmodels OLS(y, add_constant(x)).fit(cov_type="HAC", cov_kwds={"maxlags": 3 or 5,
+    # "use_correction": False}); the platform's walkforward_test checks the same numbers
+    [
+        (40, 0.5927157374777745, 7.804177027348729, 0.8203674124882043),
+        (500, 0.6016722923377951, 7.503785889308603, 32.8415787798484),
+    ],
+)
+def test_vs_benchmark_matches_statsmodels(n, beta, alpha_pct, alpha_t):
+    got = vs_benchmark(*_series(n), 252)
+    assert got == pytest.approx(
+        {"beta": beta, "alpha_pct": alpha_pct, "alpha_t": alpha_t}, rel=1e-9
+    )
+
+
+def test_vs_benchmark_needs_bars_and_a_moving_benchmark():
+    y, x = _series(500)
+    assert vs_benchmark(y[:29], x[:29], 252) == {"beta": None, "alpha_pct": None, "alpha_t": None}
+    assert vs_benchmark(y, np.zeros(500), 252)["beta"] is None
+    assert vs_benchmark(y, x, None)["alpha_pct"] is None
 
 
 def test_unknown_strategy():
