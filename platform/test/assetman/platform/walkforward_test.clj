@@ -51,6 +51,22 @@
     (is (= 3 (:trades metrics)))
     (is (= 4 (:n_obs metrics)))))
 
+(deftest stitched-sortino-counts-folds-without-trades
+  ;; the second fold never traded, so its own Sortino is nil: the stitched one still
+  ;; counts its flat days. 7.3833 is vectorbt's sortino_ratio for these five returns
+  ;; (0, 2%, -0.98%, 0, 0) at 252 periods a year.
+  (let [{:keys [metrics]}
+        (wf/stitch [{:equity {:index ["a" "b" "c"] :values [10000.0 10200.0 10100.0]}
+                     :metrics {:periods_per_year 252.0 :trades 2 :sortino 4.0}}
+                    {:equity {:index ["d" "e"] :values [10000.0 10000.0]}
+                     :metrics {:periods_per_year 252.0 :trades 0 :sortino nil}}]
+                   10000)]
+    (is (< (Math/abs (- 7.38326756930832 (:sortino metrics))) 1e-9))
+    (testing "no losing bar: nil, not infinity"
+      (is (nil? (:sortino (:metrics (wf/stitch [{:equity {:index ["a" "b"] :values [10000.0 10100.0]}
+                                                 :metrics {:periods_per_year 252.0}}]
+                                               10000))))))))
+
 (def ^:private req {:strategy "ma_crossover" :symbols ["SPY"] :grid {:fast [5 10]} :train "10d" :test "5d"})
 
 (deftest walk-forward-end-to-end

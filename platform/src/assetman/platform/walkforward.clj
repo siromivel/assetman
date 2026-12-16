@@ -105,6 +105,17 @@
          :skew (when (pos? m2) (/ m3 (Math/pow m2 1.5)))
          :kurtosis (when (pos? m2) (/ m4 (* m2 m2)))}))))
 
+(defn- sortino
+  "Annualized Sortino ratio, as vectorbt computes a single run's (target return 0): the
+  mean return over the root mean square of the losses, counting every bar, times
+  sqrt(ppy). Nil with fewer than two bars or no losing bar (vectorbt's infinity)."
+  [rets ppy]
+  (let [n (count rets)]
+    (when (and ppy (> n 1))
+      (let [down (Math/sqrt (/ (reduce + (map #(let [d (min % 0.0)] (* d d)) rets)) n))]
+        (when (pos? down)
+          (* (/ (reduce + rets) n down) (Math/sqrt ppy)))))))
+
 (defn- max-drawdown-pct [values]
   (second (reduce (fn [[peak dd] v] (let [peak (max peak v)] [peak (max dd (* 100 (- 1 (/ v peak))))]))
                   [##-Inf 0.0] values)))
@@ -126,8 +137,8 @@
                         (update :benchmark into (map #(* bs (double (or % init))) (take (count v) (concat b (repeat nil))))))))
                 {:index [] :values [] :benchmark []}
                 results)
-        rets (map (fn [a b] (- (/ b a) 1.0)) (cons init values) values)
-        {:keys [mean sd skew kurtosis]} (moments (vec rets))
+        rets (mapv (fn [a b] (- (/ b a) 1.0)) (cons init values) values)
+        {:keys [mean sd skew kurtosis]} (moments rets)
         ppys (keep #(get-in % [:metrics :periods_per_year]) results)
         ppy (when (seq ppys) (/ (reduce + ppys) (count ppys)))
         sr (when (and sd (pos? sd)) (/ mean sd))]
@@ -136,6 +147,8 @@
                :benchmark_return_pct (when (seq benchmark) (* 100 (- (/ (peek benchmark) init) 1)))
                :max_drawdown_pct (when (seq values) (max-drawdown-pct values))
                :sharpe (when (and sr ppy) (* sr (Math/sqrt ppy)))
+               ;; from the stitched returns, so folds that never traded count as flat days
+               :sortino (sortino rets ppy)
                :trades (reduce + (keep #(get-in % [:metrics :trades]) results))
                :periods_per_year ppy
                :sr_period sr :skew skew :kurtosis kurtosis :n_obs (count values)}}))
