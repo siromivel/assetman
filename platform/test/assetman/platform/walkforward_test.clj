@@ -49,7 +49,41 @@
     (is (< (Math/abs (- 5.0 (:benchmark_return_pct metrics))) 1e-9))
     (is (< (Math/abs (- 10.0 (:max_drawdown_pct metrics))) 1e-9))
     (is (= 3 (:trades metrics)))
-    (is (= 4 (:n_obs metrics)))))
+    (is (= 4 (:n_obs metrics)))
+    (is (= {:beta nil :alpha_pct nil :alpha_t nil} (select-keys metrics [:beta :alpha_pct :alpha_t]))
+        "too few bars for a t-statistic")))
+
+(defn- series
+  "Deterministic returns (y) and benchmark returns (x), heteroskedastic noise; the engine's
+  test_api builds the same."
+  [n]
+  (let [xs (mapv #(+ (* 0.01 (Math/sin (* 0.7 %))) (* 0.004 (Math/cos (+ (* 1.3 %) 0.5)))) (range n))
+        ys (mapv (fn [t x] (+ 0.0003 (* 0.6 x) (* 0.005 (Math/sin (* 2.1 t)) (+ 1 (* 0.5 (Math/sin (* 0.05 t)))))))
+                 (range n) xs)]
+    [ys xs]))
+
+(defn- rel-close? [want got tol] (< (Math/abs (- (double want) (double got))) (* tol (Math/abs (double want)))))
+
+(deftest alpha-against-the-benchmark-matches-statsmodels
+  ;; statsmodels OLS(y, add_constant(x)).fit(cov_type="HAC", cov_kwds={"maxlags": 3 or 5,
+  ;; "use_correction": False}) for these series; the engine's test_api checks the same numbers
+  (doseq [[n beta alpha-pct alpha-t] [[40 0.5927157374777745 7.804177027348729 0.8203674124882043]
+                                      [500 0.6016722923377951 7.503785889308603 32.8415787798484]]]
+    (let [[ys xs] (series n)
+          r (wf/vs-benchmark ys xs 252.0)]
+      (is (rel-close? beta (:beta r) 1e-9) n)
+      (is (rel-close? alpha-pct (:alpha_pct r) 1e-9) n)
+      (is (rel-close? alpha-t (:alpha_t r) 1e-9) n)))
+  (testing "stitched walk-forwards carry it, from the curve's and the benchmark's returns"
+    (let [[ys xs] (series 500)
+          curve #(vec (rest (reductions (fn [v r] (* v (+ 1.0 r))) 10000.0 %)))
+          {:keys [metrics]} (wf/stitch [{:equity {:index (mapv str (range 500)) :values (curve ys) :benchmark (curve xs)}
+                                         :metrics {:periods_per_year 252.0}}]
+                                       10000)]
+      (is (rel-close? 32.8415787798484 (:alpha_t metrics) 1e-6))
+      (is (rel-close? 0.6016722923377951 (:beta metrics) 1e-6))))
+  (testing "a flat benchmark has no beta"
+    (is (nil? (:beta (wf/vs-benchmark (first (series 100)) (repeat 100 0.0) 252.0))))))
 
 (deftest stitched-sortino-counts-folds-without-trades
   ;; the second fold never traded, so its own Sortino is nil: the stitched one still
@@ -116,6 +150,21 @@
         (is (= (:id r) (:id (wf/submit! sys req {:wait-ms 20000}))))
         (is (= n (count (:calls @state))))))
     (is (= [(:id r)] (map :id (wf/list-walk-forwards sys {}))))))
+
+(deftest a-walk-forwards-metrics-are-computed-when-read
+  ;; Walk-forwards that finished before Sortino was stitched (2026-12-16) stored metrics
+  ;; without it; reading one recomputes them from its test runs, as the curve already was.
+  (let [sys (seeded-system)
+        r (wf/submit! sys req {:wait-ms 20000})
+        _ (catalog/update-walk-forward! (:catalog sys) (:id r) {:metrics {:sharpe 99.0}})
+        again (wf/get-walk-forward sys (:id r))]
+    (is (= "done" (:status again)))
+    (is (= (:metrics r) (:metrics again)) "the stored metrics aren't what's returned")
+    (is (contains? (:metrics again) :sortino))
+    (testing "a resubmit returns the same analysis, with the same metrics"
+      (is (= (:metrics r) (:metrics (wf/submit! sys req {:wait-ms 20000})))))
+    (testing "listings keep the stored metrics"
+      (is (= {:sharpe 99.0} (:metrics (first (wf/list-walk-forwards sys {}))))))))
 
 (deftest walk-forwards-leave-full-range-sweeps-alone
   (let [sys (seeded-system)

@@ -102,8 +102,11 @@ candidates.")
     :description (str "Run a strategy over one ticker or a portfolio of tickers (shared cash, optional "
                       "weights and periodic rebalancing) and return headline metrics, the stats table "
                       "a per-asset breakdown, bias checks (lookahead, warmup, coverage, survivorship) and "
-                      "a selection report (deflated Sharpe over every variant tried on this data and these exact "
-                      "dates; trials_any_range counts the variants over all dates). "
+                      "a selection report (deflated Sharpe over every variant of the strategy tried on this "
+                      "data and these exact dates, and in all_strategies over every strategy's variants; "
+                      "trials_any_range counts the variants over all dates). DSR tests the Sharpe against "
+                      "zero: metrics.beta, alpha_pct and alpha_t compare the run with buy & hold of the "
+                      "same tickers (alpha_t is the t-statistic of its excess return, Newey-West). "
                       "Use `universe` for point-in-time membership. "
                       "Returns the stored result if an identical run "
                       "exists. If the run doesn't finish within wait_seconds, the status is "
@@ -164,7 +167,8 @@ candidates.")
     :title "Run parameter sweep"
     :description (str "Run a backtest request over every combination of `grid` values (at most 500 cells; "
                       "each is an ordinary deduplicated backtest). Returns per-cell metrics and the best "
-                      "cell by Sharpe with its deflated Sharpe, which accounts for every cell tried. "
+                      "cell by Sharpe with its deflated Sharpe, which accounts for every cell tried "
+                      "(selection.all_strategies: and for every other strategy's runs on the same data). "
                       "counts.done is how many distinct backtests ran (the grid's effective size): cells the "
                       "strategy rejects, or that are the same backtest as an earlier cell (a swept param "
                       "with no effect given the others), are counts.skipped, with the reason as the cell's "
@@ -195,6 +199,8 @@ candidates.")
                       "out-of-sample Sharpe, fold_counts (test folds by outcome; quote these rather than "
                       "counting folds), each fold's pick and the current pick (last fold, trained on the "
                       "latest window). Its selection report counts walk-forwards, not backtests (see scope). "
+                      "metrics.alpha_t is the out-of-sample excess return's t-statistic against buy & hold "
+                      "(Newey-West), with beta and alpha_pct (annualized). "
                       "If not finished within wait_seconds, poll get_walk_forward.")
     :inputSchema (input-schema
                   (mu/merge (mu/merge schemas/WalkForwardRequest symbol-shorthand)
