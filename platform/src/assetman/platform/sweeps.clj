@@ -10,8 +10,10 @@
   Grid: [{:param \"fast\" :values [5 10 20]} ...] (or a map param -> values); the
   first param varies slowest. Cells the strategy rejects (say fast >= slow) are
   kept as `skipped` with the reason, and don't count as trials; a sweep where
-  every cell is rejected is an error. Strings like \"5,10,20\" or \"10:50:10\" (inclusive
-  range) can be turned into values with `parse-values`."
+  every cell is rejected is an error. A best cell that traded at most once carries a
+  `warning`: at most one position, so its numbers are mostly the asset's. Strings
+  like \"5,10,20\" or \"10:50:10\" (inclusive range) can be turned into values with
+  `parse-values`."
   (:require [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.jobs :as jobs]
@@ -85,9 +87,19 @@
 
 (defn- cell-label [m] (str/join " " (for [[k v] m] (str k "=" v))))
 
+(defn- one-position-warning
+  "Set when the best cell made at most one trade: it held one position (often to the
+  end), so its Sharpe is mostly the asset's over that stretch, not the rules' timing."
+  [{{:keys [trades]} :metrics}]
+  (when (and (number? trades) (<= trades 1))
+    (str "the best cell made " trades " trade" (when (not= 1 trades) "s")
+         ": at most one position, so its metrics are mostly the asset's over that stretch "
+         "(close to buy_and_hold), not the rules' timing; check its trades before relying on it")))
+
 (defn- summarize
   "Attach each cell's run status/metrics, counts, overall status and the best cell
-  (highest Sharpe) with its selection and holdout reports."
+  (highest Sharpe) with its selection and holdout reports, and a warning when it
+  traded at most once."
   [{:keys [catalog] :as sys} sw]
   (let [rows (into {} (map (juxt :id identity))
                    (catalog/backtests-by-id catalog (vec (distinct (map :run (:cells sw))))))
@@ -107,10 +119,12 @@
                          (zero? (counts "done" 0)) "failed"
                          :else "done")
            :best (when best
-                   (let [row (rows (:run best))]
-                     (assoc best
-                            :selection (selection/for-run catalog row)
-                            :holdout (backtests/holdout-report sys row)))))))
+                   (let [row (rows (:run best))
+                         warning (one-position-warning best)]
+                     (cond-> (assoc best
+                                    :selection (selection/for-run catalog row)
+                                    :holdout (backtests/holdout-report sys row))
+                       warning (assoc :warning warning)))))))
 
 (defn get-sweep [{:keys [catalog] :as sys} id]
   (some->> (catalog/sweep catalog id) (summarize sys)))

@@ -36,7 +36,8 @@
    :canonical_params (stub-canonical spec)})
 
 (defn stub
-  "state atom keys: :calls (vector of specs), :version, :fail? , :latch (promise to block on)"
+  "state atom keys: :calls (vector of specs), :version, :fail? , :latch (promise to block on),
+  :trades (every run's trade count, default 3)"
   [state]
   (reify engine/Engine
     (run-backtest [_ spec]
@@ -44,7 +45,7 @@
       (some-> (:latch @state) deref)
       (when (:fail? @state) (throw (ex-info "engine blew up" {})))
       {:spec spec
-       :metrics {:total_return_pct 12.5 :sharpe 1.1 :trades 3
+       :metrics {:total_return_pct 12.5 :sharpe 1.1 :trades (:trades @state 3)
                  ;; vary the per-bar Sharpe with params so trial variance is non-zero
                  :sr_period (+ 0.05 (* 0.001 (or (get-in spec [:params "fast"]) 0)))
                  :skew 0.0 :kurtosis 3.0 :n_obs 1000}

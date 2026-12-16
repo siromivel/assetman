@@ -164,8 +164,12 @@ candidates.")
     :title "Run parameter sweep"
     :description (str "Run a backtest request over every combination of `grid` values (at most 500 cells; "
                       "each is an ordinary deduplicated backtest). Returns per-cell metrics and the best "
-                      "cell by Sharpe with its deflated Sharpe, which accounts for every cell tried. If not "
-                      "finished within wait_seconds, poll get_sweep.")
+                      "cell by Sharpe with its deflated Sharpe, which accounts for every cell tried. "
+                      "counts.done is how many distinct backtests ran (the grid's effective size): cells the "
+                      "strategy rejects, or that are the same backtest as an earlier cell (a swept param "
+                      "with no effect given the others), are counts.skipped, with the reason as the cell's "
+                      "error, and aren't trials. The best cell has a warning when it traded at most once. "
+                      "If not finished within wait_seconds, poll get_sweep.")
     :inputSchema (input-schema
                   (-> schemas/SweepRequest
                       (mu/merge symbol-shorthand)

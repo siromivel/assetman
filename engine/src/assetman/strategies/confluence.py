@@ -143,6 +143,11 @@ class Confluence(Strategy):
     high / below the prior donchian_exit bars' lowest low). Settings of rules that
     aren't listed have no effect.
 
+    An exit needs `exit_min` voting rules bearish on the same bar. Rules that rarely
+    agree may never close a position: with rules "donchian,stoch" and exit_min 2, a
+    channel breakdown seldom comes with an overbought %K, so the first entry is held
+    to the end (one trade, close to buy-and-hold). Check the trade count.
+
     When a bar has enough votes both ways, the position doesn't change. Mixing rule
     types makes that common: rsi, stoch and cci call a dip bullish (oversold) while
     the trend-following rules call it bearish. To buy dips in an uptrend, put trend
