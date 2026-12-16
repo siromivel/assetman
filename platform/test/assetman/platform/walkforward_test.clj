@@ -117,6 +117,21 @@
         (is (= n (count (:calls @state))))))
     (is (= [(:id r)] (map :id (wf/list-walk-forwards sys {}))))))
 
+(deftest a-walk-forwards-metrics-are-computed-when-read
+  ;; Walk-forwards that finished before Sortino was stitched (2026-12-16) stored metrics
+  ;; without it; reading one recomputes them from its test runs, as the curve already was.
+  (let [sys (seeded-system)
+        r (wf/submit! sys req {:wait-ms 20000})
+        _ (catalog/update-walk-forward! (:catalog sys) (:id r) {:metrics {:sharpe 99.0}})
+        again (wf/get-walk-forward sys (:id r))]
+    (is (= "done" (:status again)))
+    (is (= (:metrics r) (:metrics again)) "the stored metrics aren't what's returned")
+    (is (contains? (:metrics again) :sortino))
+    (testing "a resubmit returns the same analysis, with the same metrics"
+      (is (= (:metrics r) (:metrics (wf/submit! sys req {:wait-ms 20000})))))
+    (testing "listings keep the stored metrics"
+      (is (= {:sharpe 99.0} (:metrics (first (wf/list-walk-forwards sys {}))))))))
+
 (deftest walk-forwards-leave-full-range-sweeps-alone
   (let [sys (seeded-system)
         sweep {:strategy "ma_crossover" :symbols ["SPY"] :grid {:fast [5 10 15]}

@@ -270,8 +270,11 @@
 (defn get-walk-forward
   "The analysis with per-fold sweep/test status and metrics, and :fold_counts (how
   many test windows were positive, negative, without trades, …); when done, the
-  stitched out-of-sample curve (thinned to `max-points`) and a selection report
-  across the walk-forwards tried on this data. A running analysis whose driving
+  stitched out-of-sample curve (thinned to `max-points`), its :metrics and a
+  selection report across the walk-forwards tried on this data. The metrics are
+  computed from the test runs on every read, like the curve, not the ones stored
+  when it finished, so an analysis from before a metric existed has it too
+  (list-walk-forwards shows the stored ones). A running analysis whose driving
   process died reports status `interrupted` (submit it again to resume)."
   ([sys id] (get-walk-forward sys id {}))
   ([{:keys [catalog data-dir] :as sys} id {:keys [max-points]}]
@@ -298,6 +301,7 @@
        (cond-> (assoc (dissoc wf :worker) :folds folds :fold_counts (fold-counts folds) :status status)
          stitched
          (assoc :equity (cond-> (:equity stitched) max-points (backtests/downsample-equity max-points))
+                :metrics oos
                 :in_sample {:mean_sharpe (when (seq is-sharpes) (/ (reduce + is-sharpes) (count is-sharpes)))}
                 :efficiency (let [m (when (seq is-sharpes) (/ (reduce + is-sharpes) (count is-sharpes)))]
                               (when (and m (pos? m) (:sharpe oos)) (/ (:sharpe oos) m)))
