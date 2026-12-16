@@ -11,8 +11,9 @@
   first param varies slowest. Cells the strategy rejects (say fast >= slow) are
   kept as `skipped` with the reason, and don't count as trials; a sweep where
   every cell is rejected is an error. A best cell that traded at most once carries a
-  `warning`: one position held, so its numbers are mostly the asset's. Strings like \"5,10,20\" or \"10:50:10\" (inclusive
-  range) can be turned into values with `parse-values`."
+  `warning`: at most one position, so its numbers are mostly the asset's. Strings
+  like \"5,10,20\" or \"10:50:10\" (inclusive range) can be turned into values with
+  `parse-values`."
   (:require [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.jobs :as jobs]
