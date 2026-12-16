@@ -39,6 +39,8 @@
     (testing "every cell is a trial in the best cell's selection report"
       (is (= 6 (get-in sw [:best :selection :trials])))
       (is (number? (get-in sw [:best :selection :dsr]))))
+    (testing "a best cell with several trades has no warning"
+      (is (not (contains? (:best sw) :warning))))
     (testing "no lockbox: the best cell is flagged unprotected"
       (is (= "unprotected" (get-in sw [:best :holdout :period]))))
     (testing "re-submitting is the same sweep and runs nothing new"
@@ -53,6 +55,13 @@
                                            {:wait-ms 10000})))))
     (is (= [(:id sw)] (map :id (sweeps/list-sweeps sys {}))))
     (is (= 6 (count (bt/list-runs sys {}))))))
+
+(deftest a-best-cell-that-traded-once-is-flagged
+  (let [state (doto (stub/new-state) (swap! assoc :trades 1))
+        sw (sweeps/submit! (seeded-system state) (assoc req :grid {:fast [5 10]}) {:wait-ms 10000})]
+    (is (= "done" (:status sw)))
+    (is (re-find #"made 1 trade: at most one position" (get-in sw [:best :warning])))
+    (is (= 2 (get-in sw [:best :selection :trials])) "still the best cell, still counted")))
 
 (deftest params-without-effect-share-a-run
   (let [state (stub/new-state)
