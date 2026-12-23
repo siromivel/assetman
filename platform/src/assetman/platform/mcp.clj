@@ -207,7 +207,8 @@ candidates.")
                       "trades a year and rarely shows alpha, and if it finds at least one strong pattern planted "
                       "in the noise: a trend, a dip that recovers in days (dip) or in weeks (slow_dip). "
                       "passing_grid is a grid whose every setting passed (null if none did): sweep that. "
-                      "cells has each setting's numbers and why it failed. Passing isn't evidence of an edge. "
+                      "cells has each setting's numbers and why it failed. skipped counts the combinations "
+                      "the strategy rejects, which aren't run; skipped_cells says why. Passing isn't evidence of an edge. "
                       "One ticker, at most 60 settings; a few minutes. If not finished within wait_seconds, "
                       "poll get_screen.")
     :inputSchema (input-schema
@@ -222,7 +223,7 @@ candidates.")
 
    {:name "get_screen"
     :title "Get screen"
-    :description "A screen by id: status, the grid that passed, and every setting's numbers."
+    :description "A screen by id: status, the grid that passed, every setting's numbers, and the combinations skipped."
     :inputSchema (input-schema [:map [:id :string]])
     :annotations {:readOnlyHint true}
     :handler (fn [sys {:keys [id]}]

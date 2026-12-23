@@ -46,10 +46,16 @@
 (deftest duplicates-are-screened-and-rejected-settings-are-harmless
   (let [state (stub/new-state)
         sys (seeded-system state)]
-    (screens/submit! sys (assoc req :grid {:fast [5 200]}) {:wait-ms 10000})
+    (let [s (screens/submit! sys (assoc req :grid {:fast [5 200]}) {:wait-ms 10000})]
+      (is (= [1 [{:fast 200}]] [(:skipped s) (map :params (:skipped_cells s))]))
+      (is (every? (comp not-empty :error) (:skipped_cells s)) "each with the strategy's reason")
+      (is (= s (assoc (screens/get-screen sys (:id s)) :requests (:requests s))) "and they're stored"))
     (is (= [{"fast" 5}] (map :swept (:cells (first (:screens @state))))))
     (is (= [{"fast" 200}] (:harmless (first (:screens @state)))) "the strategy rejects it: a sweep skips it")
-    (screens/submit! sys {:strategy "gated" :symbols ["SPY"] :grid {:use_x [false true] :x [1 2]}} {:wait-ms 10000})
+    (is (= [0 []] ((juxt :skipped :skipped_cells)
+                   (screens/submit! sys {:strategy "gated" :symbols ["SPY"] :grid {:use_x [false true] :x [1 2]}}
+                                    {:wait-ms 10000})))
+        "a duplicate is screened, not skipped")
     (let [{:keys [cells harmless]} (second (:screens @state))]
       (is (= 4 (count cells)) "x=2 repeats x=1 while use_x is off: it passes or fails with it")
       (is (= (:params (first cells)) (:params (second cells))))
