@@ -28,24 +28,26 @@
   (when-let [{:keys [result] :as row} (catalog/screen catalog id)]
     (merge (dissoc row :result :worker) result)))
 
-(defn- execute! [{:keys [engine catalog data-dir]} id engine-spec]
+(defn- execute! [{:keys [engine catalog data-dir]} id engine-spec rejected]
   (catalog/screen-started! catalog id)
   (try
     (catalog/screen-finished! catalog id {:status "done"
-                                          :result (engine/screen engine (assoc engine-spec :data_dir data-dir))})
+                                          :result (merge (engine/screen engine (assoc engine-spec :data_dir data-dir))
+                                                         rejected)})
     (catch Throwable e
       (log/warn (str "screen " id " failed: " (or (:traceback (ex-data e)) (ex-message e))))
       (catalog/screen-finished! catalog id {:status "failed" :error (or (ex-message e) (str (class e)))}))))
 
-(defn- enqueue! [{:keys [^ExecutorService executor data-dir] :as sys} id engine-spec]
+(defn- enqueue! [{:keys [^ExecutorService executor data-dir] :as sys} id engine-spec rejected]
   (.computeIfAbsent ^ConcurrentHashMap running [data-dir id]
                     (fn [k] (.submit executor ^Callable (fn []
-                                                          (try (execute! sys id engine-spec)
+                                                          (try (execute! sys id engine-spec rejected)
                                                                (finally (.remove ^ConcurrentHashMap running k))))))))
 
 (defn submit!
   "Screen `request` (a sweep request for one ticker, plus :min_trades_per_year). An identical
-  finished screen is returned as it is. With :wait-ms, waits up to that long."
+  finished screen is returned as it is. With :wait-ms, waits up to that long. Combinations the
+  strategy rejects aren't run: the result has how many (:skipped) and why (:skipped_cells)."
   [{:keys [catalog data-dir] :as sys} {:keys [min_trades_per_year universe] :as request} {:keys [wait-ms]}]
   (when (or (not-empty universe) (not= 1 (count (:symbols request))))
     (throw (bad-request "a screen takes one ticker: its histories are made from that ticker's bars" {})))
@@ -60,17 +62,18 @@
                    :let [run (or run (some (fn [c] (when (= (:params c) (twins swept)) (:run c))) cells))]
                    :when run]
                {:swept swept :params (params run)})
+        rejected (vec (for [{:keys [skipped params]} cells
+                            :when (and skipped (not (twins params)))]
+                        {:params params :error skipped}))
         engine-spec (assoc (dissoc spec :params)
                            :grid (into (array-map) (map (juxt :param :values)) grid)
                            :cells (vec runs)
-                           :harmless (vec (for [{:keys [skipped] swept :params} cells
-                                                :when (and skipped (not (twins swept)))]
-                                            swept))
+                           :harmless (mapv :params rejected)
                            :min_trades_per_year min_trades_per_year)
         {:keys [enqueue?]} (catalog/claim-screen! catalog {:id id :spec spec :grid grid
                                                            :worker catalog/this-worker})
         fut (if enqueue?
-              (enqueue! sys id engine-spec)
+              (enqueue! sys id engine-spec {:skipped (count rejected) :skipped_cells rejected})
               (.get ^ConcurrentHashMap running [data-dir id]))]
     (jobs/await-all [{:future fut}] wait-ms)
     (get-screen sys id)))

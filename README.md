@@ -204,7 +204,8 @@ and shows alpha over vol-targeted buy & hold in at most 10% of the histories, an
 least one planted pattern in half of its histories. The patterns' strengths are fixed, set so
 that textbook strategies find them (`engine/src/assetman/screen.py`). Passing says a setting is
 worth a trial, not that it has an edge; a strategy built for some other pattern can fail
-unfairly. At most 60 settings, a few seconds each.
+unfairly. At most 60 settings, a few seconds each. Combinations the strategy rejects aren't run,
+as in a sweep: `skipped` counts them and `skipped_cells` gives each one's reason.
 
 ### Universes
 
