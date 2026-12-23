@@ -107,6 +107,11 @@ candidates.")
                       "trials_any_range counts the variants over all dates). DSR tests the Sharpe against "
                       "zero: metrics.beta, alpha_pct and alpha_t compare the run with buy & hold of the "
                       "same tickers (alpha_t is the t-statistic of its excess return, Newey-West). "
+                      "beta_vol_target, alpha_pct_vol_target and alpha_t_vol_target do the same against "
+                      "buy & hold with volatility targeting (the run's own target_vol, or 15% when it has "
+                      "none) and the run's costs, and sharpe_vol_target is that benchmark's Sharpe: the "
+                      "harder test, since volatility targeting alone can beat plain buy & hold. "
+                      "metrics.trades includes a position still open at the end; closed_trades doesn't. "
                       "Use `universe` for point-in-time membership. "
                       "Returns the stored result if an identical run "
                       "exists. If the run doesn't finish within wait_seconds, the status is "
@@ -200,7 +205,10 @@ candidates.")
                       "counting folds), each fold's pick and the current pick (last fold, trained on the "
                       "latest window). Its selection report counts walk-forwards, not backtests (see scope). "
                       "metrics.alpha_t is the out-of-sample excess return's t-statistic against buy & hold "
-                      "(Newey-West), with beta and alpha_pct (annualized). "
+                      "(Newey-West), with beta and alpha_pct (annualized); alpha_t_vol_target, "
+                      "beta_vol_target and alpha_pct_vol_target are against volatility-targeted buy & hold "
+                      "with the run's costs. metrics.closed_trades counts the exits; metrics.trades also "
+                      "counts a position held across test windows once per window. "
                       "If not finished within wait_seconds, poll get_walk_forward.")
     :inputSchema (input-schema
                   (mu/merge (mu/merge schemas/WalkForwardRequest symbol-shorthand)

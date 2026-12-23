@@ -45,7 +45,52 @@ def test_run_backtest_offline_is_json_safe():
         "vol_window": 20,
     }
     assert res["metrics"]["periods_per_year"] > 0
-    assert {"beta", "alpha_pct", "alpha_t"} <= set(res["metrics"])
+    for k in ("beta", "alpha_pct", "alpha_t"):
+        assert {k, f"{k}_vol_target"} <= set(res["metrics"])
+    assert len(res["equity"]["benchmark_vol_target"]) == len(res["equity"]["values"])
+    closed = [t for t in res["trades"] if t["status"] == "Closed"]
+    assert res["metrics"]["closed_trades"] == len(closed) > 0
+
+
+def _offline(strategy, **params):
+    return run_backtest(
+        {"strategy": strategy, "symbols": ["SYN"], "offline": True, "start": "2021-06-01"}
+        | {"params": params}
+    )
+
+
+@pytest.mark.parametrize("params", [{"target_vol": 0.1, "vol_window": 30}, {"target_vol": 0.15}])
+def test_vol_target_benchmark_is_buy_and_hold_with_the_runs_target(params):
+    held = _offline("buy_and_hold", **params)
+    assert held["equity"]["benchmark_vol_target"] == held["equity"]["values"]
+    m = held["metrics"]
+    # against itself: all beta, no alpha, and no t-statistic made of rounding
+    assert m["beta_vol_target"] == pytest.approx(1)
+    assert m["alpha_pct_vol_target"] == pytest.approx(0, abs=1e-9)
+    assert m["alpha_t_vol_target"] is None
+    assert m["sharpe_vol_target"] == pytest.approx(m["sharpe"])
+    assert m["closed_trades"] == 0 and m["trades"] == 1  # still open at the end
+    # Any strategy with the same target is measured against the same curve, nearly: bars per
+    # year come from the bars loaded, and strategies load different warmups.
+    crossed = _offline("ma_crossover", fast=10, slow=30, **params)
+    assert crossed["equity"]["benchmark_vol_target"] == pytest.approx(
+        held["equity"]["values"], rel=1e-3
+    )
+
+
+def test_vol_target_benchmark_defaults_to_15_percent():
+    plain, targeted = _offline("buy_and_hold"), _offline("buy_and_hold", target_vol=0.15)
+    assert plain["equity"]["benchmark_vol_target"] == targeted["equity"]["values"]
+    assert plain["equity"]["benchmark_vol_target"] != plain["equity"]["benchmark"]
+    assert plain["metrics"]["alpha_t_vol_target"] is not None
+    # vol_window alone sets nothing: without a target it has no effect on the run
+    assert _offline("buy_and_hold", vol_window=60)["metrics"] == plain["metrics"]
+
+
+def test_vol_target_benchmark_pays_the_runs_costs():
+    free = _offline("buy_and_hold", fees=0.0, slippage=0.0)["equity"]["benchmark_vol_target"]
+    paid = _offline("buy_and_hold", fees=0.01)["equity"]["benchmark_vol_target"]
+    assert paid[-1] < free[-1]
 
 
 def _series(n):

@@ -223,6 +223,11 @@ def simulate(
     )
 
 
+# The volatility target of the benchmark for runs that don't set `target_vol` themselves.
+BENCHMARK_TARGET_VOL = 0.15
+BENCHMARK_VOL_WINDOW = 20
+
+
 def vol_scale(close: pd.Series, target_vol: float, window: int, ppy: float | None) -> pd.Series:
     """Exposure multiplier min(1, target_vol / realized vol), realized from the
     trailing `window` returns up to and including each bar (causal)."""

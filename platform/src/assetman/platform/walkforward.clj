@@ -121,7 +121,7 @@
   percent (:alpha_pct) and its t-statistic (:alpha_t) with Newey-West standard errors
   (Bartlett kernel, lag floor(4 (n/100)^(2/9)), no small-sample correction). The same
   formula as the engine's vs_benchmark for a single run; nil values with fewer than 30
-  bars or a flat benchmark."
+  bars or a flat benchmark, and a nil :alpha_t when the two series are the same one."
   [rets bench-rets ppy]
   (let [pairs (filterv (fn [[y x]] (and (Double/isFinite y) (Double/isFinite x)))
                        (map (fn [y x] [(double y) (double x)]) rets bench-rets))
@@ -147,39 +147,65 @@
             ;; first row of (X'X)^-1, X = [1 x]
             i0 (/ sxx det)
             i1 (/ (- sx) det)
+            my (/ sy n)
+            ;; what's left is rounding (the engine's SAME_SERIES)
+            same? (<= (reduce + (map #(* % %) u0))
+                      (* 1e-20 (reduce + (map #(let [d (- % my)] (* d d)) ys))))
             var-alpha (+ (* i0 i0 (s u0 u0)) (* 2 i0 i1 (s u0 u1)) (* i1 i1 (s u1 u1)))]
         {:beta beta
          :alpha_pct (when ppy (* 100 alpha ppy))
-         :alpha_t (when (pos? var-alpha) (/ alpha (Math/sqrt var-alpha)))}))))
+         :alpha_t (when (and (pos? var-alpha) (not same?)) (/ alpha (Math/sqrt var-alpha)))}))))
 
 (defn- max-drawdown-pct [values]
   (second (reduce (fn [[peak dd] v] (let [peak (max peak v)] [peak (max dd (* 100 (- 1 (/ v peak))))]))
                   [##-Inf 0.0] values)))
 
+(defn- chain
+  "One curve from the folds' curves: each starts from the previous one's ending value.
+  `n-bars`: the bars each fold should have (a missing point counts as flat)."
+  [curves n-bars init]
+  (reduce (fn [acc [curve n]]
+            (let [s (/ (or (peek acc) init) init)]
+              (into acc (map #(* s (double (or % init)))) (take n (concat curve (repeat nil))))))
+          [] (map vector curves n-bars)))
+
+(defn- returns [curve init]
+  (mapv (fn [a b] (- (/ b a) 1.0)) (cons init curve) curve))
+
+(defn- vs-vol-target
+  "The stitched run against its folds' volatility-targeted buy & hold: vs-benchmark's
+  numbers, and that benchmark's own Sharpe. nil when a fold's result has no such curve
+  (made before the engine had one): part of the period can't stand for all of it."
+  [results rets curve init ppy]
+  (let [known? (and (seq results) (every? #(seq (get-in % [:equity :benchmark_vol_target])) results))
+        bench-rets (when known? (returns curve init))
+        {:keys [beta alpha_pct alpha_t]} (when known? (vs-benchmark rets bench-rets ppy))
+        {:keys [mean sd]} (when known? (moments bench-rets))]
+    {:beta_vol_target beta :alpha_pct_vol_target alpha_pct :alpha_t_vol_target alpha_t
+     :sharpe_vol_target (when (and sd (pos? sd) ppy) (* (/ mean sd) (Math/sqrt ppy)))}))
+
 (defn stitch
   "Chain fold test results into one curve: each fold starts from the previous
-  fold's ending value. `results`: [{:equity {:index :values :benchmark} :metrics}],
-  in order. Returns {:equity :metrics} (metrics comparable to a single run's)."
+  fold's ending value. `results`: [{:equity {:index :values :benchmark
+  :benchmark_vol_target} :metrics :trades}], in order. Returns {:equity :metrics}
+  (metrics comparable to a single run's)."
   [results init-cash]
   (let [init (double init-cash)
-        {:keys [index values benchmark]}
-        (reduce (fn [{:keys [values benchmark] :as acc} {{i :index v :values b :benchmark} :equity}]
-                  (let [s (/ (or (peek values) init) init)
-                        bs (/ (or (peek benchmark) init) init)]
-                    (-> acc
-                        (update :index into i)
-                        (update :values into (map #(* s (double %)) v))
-                        ;; one benchmark point per bar (a missing one counts as flat)
-                        (update :benchmark into (map #(* bs (double (or % init))) (take (count v) (concat b (repeat nil))))))))
-                {:index [] :values [] :benchmark []}
-                results)
-        rets (mapv (fn [a b] (- (/ b a) 1.0)) (cons init values) values)
-        bench-rets (mapv (fn [a b] (- (/ b a) 1.0)) (cons init benchmark) benchmark)
+        index (into [] (mapcat #(get-in % [:equity :index])) results)
+        n-bars (map #(count (get-in % [:equity :values])) results)
+        curve (fn [k] (chain (map #(get-in % [:equity k]) results) n-bars init))
+        values (curve :values)
+        benchmark (curve :benchmark)
+        vol-target (curve :benchmark_vol_target)
+        rets (returns values init)
+        bench-rets (returns benchmark init)
         {:keys [mean sd skew kurtosis]} (moments rets)
         ppys (keep #(get-in % [:metrics :periods_per_year]) results)
         ppy (when (seq ppys) (/ (reduce + ppys) (count ppys)))
         sr (when (and sd (pos? sd)) (/ mean sd))]
-    {:equity {:index index :values values :benchmark benchmark}
+    {:equity (cond-> {:index index :values values :benchmark benchmark}
+               (every? #(seq (get-in % [:equity :benchmark_vol_target])) results)
+               (assoc :benchmark_vol_target vol-target))
      :metrics (merge
                {:total_return_pct (when (seq values) (* 100 (- (/ (peek values) init) 1)))
                 :benchmark_return_pct (when (seq benchmark) (* 100 (- (/ (peek benchmark) init) 1)))
@@ -188,10 +214,14 @@
                 ;; from the stitched returns, so folds that never traded count as flat days
                 :sortino (sortino rets ppy)
                 :trades (reduce + (keep #(get-in % [:metrics :trades]) results))
+                ;; a position open at a fold's end is entered again by the next one, so :trades
+                ;; counts it once per fold: these are the exits the strategy decided
+                :closed_trades (count (filter #(= "Closed" (:status %)) (mapcat :trades results)))
                 :periods_per_year ppy
                 :sr_period sr :skew skew :kurtosis kurtosis :n_obs (count values)}
                ;; on the stitched benchmark's per-bar returns: bars spent in cash count as flat
-               (vs-benchmark rets bench-rets ppy))}))
+               (vs-benchmark rets bench-rets ppy)
+               (vs-vol-target results rets vol-target init ppy))}))
 
 ;; ── orchestration ───────────────────────────────────────────────────────────
 

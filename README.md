@@ -32,7 +32,7 @@ The platform talks to the engine only through **one small contract**:
 describe_strategies() -> [{name, kind, doc, params: [{name, type, default, doc?, min?, max?, choices?}]}]
 code_version()        -> str
 plan(spec)            -> {series: [{alias, ticker, source, symbol, interval, first, last, warmup_*, missing}]}
-run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values, benchmark},
+run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values, benchmark, benchmark_vol_target},
                           assets: [...], trades: [...], bias: {lookahead, warmup, coverage, survivorship}}
 spec = {strategy, symbols, source?, interval?, start?, end?, weights?, rebalance?, membership?,
         missing_data?, params?, offline?, data_dir?}
@@ -217,7 +217,8 @@ What a backtest assumes, and the params that control it:
   equities get about 252 periods a year, daily crypto 365, and intraday whatever trades.
   Durations in the stats are calendar time.
 - **Trades** are whole positions, from entry until fully closed, so rebalancing doesn't
-  inflate trade counts or win rate.
+  inflate trade counts or win rate. `trades` includes a position still open at the end;
+  `closed_trades` doesn't.
 - **Calendars:** each asset trades only on its own bars. A decision made while its market is
   closed (e.g. Saturday, for a stock in a crypto portfolio) fills at its next open.
 - **Costs matter at high turnover.** Hourly BTC `ma_crossover` makes about 230% with free
@@ -236,7 +237,12 @@ A run with several tickers is **one portfolio with shared cash**:
   targets on the first bar of each period. Sells execute before buys within a bar.
 - **Mixed feeds:** `binance:BTCUSDT` overrides the run's default source for one ticker.
   Each asset keeps its own calendar; valuation carries the last known price.
-- **Benchmark:** buy & hold of the same weights, with no fees and no rebalancing.
+- **Benchmarks:** buy & hold of the same weights, with no fees and no rebalancing; and
+  volatility-targeted buy & hold, which pays the run's fees and slippage and uses its
+  `target_vol` and `vol_window` (15% over 20 bars when it has no target). `beta`,
+  `alpha_pct` and `alpha_t` measure a run against the first, and the same names with
+  `_vol_target` against the second. Volatility targeting alone can beat plain buy & hold,
+  so only the second says whether the entries and exits add anything.
 - **Per-asset breakdown:** results list each asset's PnL, its contribution to the total return
   (these add up), trades, time in market, and its own buy & hold return.
 - `buy_and_hold` + weights + `rebalance` gives a static allocation, e.g. a monthly-rebalanced 60/40.

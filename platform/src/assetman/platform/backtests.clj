@@ -366,7 +366,7 @@
   "Thin an equity curve to roughly `max-points` points for display: per bucket keep
   the first point and the strategy's min and max (so drawdowns and spikes survive),
   plus the last point. Adds :downsampled_from when it thins anything."
-  [{:keys [index values benchmark] :as equity} max-points]
+  [{:keys [index values benchmark benchmark_vol_target] :as equity} max-points]
   (let [values (vec values)
         n (count values)]
     (if (or (nil? max-points) (<= n (max 3 max-points)))
@@ -383,7 +383,8 @@
                        (range buckets))
             pick (fn [xs] (let [xs (vec xs)] (mapv #(nth xs %) keep)))]
         (cond-> {:index (pick index) :values (pick values) :downsampled_from n}
-          benchmark (assoc :benchmark (pick benchmark)))))))
+          benchmark (assoc :benchmark (pick benchmark))
+          benchmark_vol_target (assoc :benchmark_vol_target (pick benchmark_vol_target)))))))
 
 (defn- reads-from? [data ts]
   (some #(and (map? %) (:last_ts %) (not (neg? (compare (:last_ts %) ts)))) (vals data)))

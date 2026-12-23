@@ -82,8 +82,41 @@
                                        10000)]
       (is (rel-close? 32.8415787798484 (:alpha_t metrics) 1e-6))
       (is (rel-close? 0.6016722923377951 (:beta metrics) 1e-6))))
+  (testing "a series against itself has no t-statistic, only rounding"
+    (let [[_ xs] (series 500)
+          r (wf/vs-benchmark (mapv #(- (/ (* 3.7 (+ 1.0 %)) 3.7) 1.0) xs) xs 252.0)]
+      (is (rel-close? 1.0 (:beta r) 1e-9))
+      (is (nil? (:alpha_t r)))))
   (testing "a flat benchmark has no beta"
     (is (nil? (:beta (wf/vs-benchmark (first (series 100)) (repeat 100 0.0) 252.0))))))
+
+(deftest stitched-vol-target-benchmark-and-closed-trades
+  (let [[ys xs] (series 500)
+        curve #(vec (rest (reductions (fn [v r] (* v (+ 1.0 r))) 10000.0 %)))
+        fold (fn [from to statuses]
+               {:equity {:index (mapv str (range from to))
+                         :values (curve (subvec ys from to))
+                         :benchmark (curve (repeat (- to from) 0.001))
+                         :benchmark_vol_target (curve (subvec xs from to))}
+                :metrics {:periods_per_year 252.0 :trades (count statuses)}
+                :trades (mapv #(hash-map :status %) statuses)})
+        folds [(fold 0 200 ["Closed" "Open"]) (fold 200 500 ["Open"])]
+        {:keys [equity metrics]} (wf/stitch folds 10000)]
+    (testing "chained over the folds, the same numbers as the whole series"
+      (is (= 500 (count (:benchmark_vol_target equity))))
+      (is (rel-close? 32.8415787798484 (:alpha_t_vol_target metrics) 1e-6))
+      (is (rel-close? 7.503785889308603 (:alpha_pct_vol_target metrics) 1e-6))
+      (is (rel-close? 0.6016722923377951 (:beta_vol_target metrics) 1e-6))
+      (is (number? (:sharpe_vol_target metrics))))
+    (testing "a position held across folds isn't an exit"
+      (is (= 3 (:trades metrics)))
+      (is (= 1 (:closed_trades metrics))))
+    (testing "a fold from an engine without the benchmark: no number, rather than one for the rest"
+      (let [{:keys [equity metrics]} (wf/stitch (update-in folds [0 :equity] dissoc :benchmark_vol_target) 10000)]
+        (is (= [nil nil nil nil] (map metrics [:beta_vol_target :alpha_pct_vol_target :alpha_t_vol_target
+                                               :sharpe_vol_target])))
+        (is (nil? (:benchmark_vol_target equity)))
+        (is (number? (:sharpe metrics)))))))
 
 (deftest stitched-sortino-counts-folds-without-trades
   ;; the second fold never traded, so its own Sortino is nil: the stitched one still
