@@ -12,13 +12,18 @@
   (run-backtest [engine spec]
     "Run one backtest. `spec` keys: :strategy :symbols :source :interval :start :end
     :params :offline :data_dir. Returns {:spec :metrics :stats [{:name :value}]
-    :equity {:index :values :benchmark} :trades [...]}.")
+    :equity {:index :values :benchmark :benchmark_vol_target} :trades [...]}.")
   (strategies [engine]
     "[{:name :kind :doc :params [{:name :type :default :doc? :min? :max? :choices?}]}]")
   (plan [engine spec]
     "The exact bars a run of `spec` reads: {:series [{:alias :ticker :source :symbol
     :interval :first :last :bars :warmup_needed :warmup_available :missing}]}.
     Throws ex-info {:type :engine-error} for invalid specs.")
+  (screen [engine spec]
+    "Run a grid's settings on synthetic histories made from one ticker's bars. `spec`: a
+    backtest spec without :params, plus :grid {param [values]}, :cells [{:swept :params}],
+    :harmless [swept] and :min_trades_per_year. Returns {:passed :failed :passing_grid :years
+    :cells [{:params :trades_per_year :noise_alpha :found :passed :failed}] :rules}.")
   (code-version [engine]
     "Opaque string that changes whenever results could change for the same inputs."))
 
@@ -55,6 +60,7 @@
   (run-backtest [_ spec] (call "run_backtest" (walk/stringify-keys spec)))
   (strategies [_] (call "describe_strategies"))
   (plan [_ spec] (call "plan" (walk/stringify-keys spec)))
+  (screen [_ spec] (call "screen" (walk/stringify-keys spec)))
   (code-version [_] (call "code_version")))
 
 (def default-engine (->PythonEngine))

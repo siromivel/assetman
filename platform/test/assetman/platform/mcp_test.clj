@@ -127,6 +127,16 @@
         (is (true? (:isError r)))
         (is (str/includes? (get-in r [:content 0 :text]) "no lockbox"))))))
 
+(deftest screen-tools
+  (let [sys (seeded-system)
+        s (:structuredContent (call-tool sys "run_screen" {:strategy "ma_crossover" :symbol "SPY"
+                                                           :grid {:fast [5 10]}}))]
+    (is (= ["done" 1 {:fast [5]}] ((juxt :status :passed :passing_grid) s)))
+    (is (= s (:structuredContent (call-tool sys "get_screen" {:id (:id s)}))))
+    (is (true? (:isError (call-tool sys "get_screen" {:id "nope"}))))
+    (is (true? (:isError (call-tool sys "run_screen" {:strategy "ma_crossover" :symbols ["SPY" "QQQ"]
+                                                      :grid {:fast [5]}}))))))
+
 (deftest walk-forward-tools
   (let [sys (seeded-system)
         r (:structuredContent (call-tool sys "run_walk_forward" {:strategy "ma_crossover" :symbols ["SPY"]

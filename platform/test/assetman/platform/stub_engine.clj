@@ -58,6 +58,15 @@
        :equity {:index ["2024-01-01T00:00:00"] :values [10000.0]}
        :trades []})
     (strategies [_] strategies)
+    (screen [_ spec]
+      (swap! state update :screens (fnil conj []) spec)
+      (when (:fail? @state) (throw (ex-info "engine blew up" {})))
+      ;; settings with fast under 10 pass
+      (let [cells (for [{:keys [swept]} (:cells spec)]
+                    {:params swept :passed (< (get swept "fast" 0) 10) :failed []})]
+        {:passed (count (filter :passed cells)) :failed (count (remove :passed cells))
+         :passing_grid {"fast" (vec (keep #(when (:passed %) (get-in % [:params "fast"])) cells))}
+         :cells (vec cells)}))
     (plan [_ spec] (stub-plan spec))
     (code-version [_] (:version @state "v1"))))
 

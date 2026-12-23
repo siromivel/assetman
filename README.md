@@ -32,7 +32,8 @@ The platform talks to the engine only through **one small contract**:
 describe_strategies() -> [{name, kind, doc, params: [{name, type, default, doc?, min?, max?, choices?}]}]
 code_version()        -> str
 plan(spec)            -> {series: [{alias, ticker, source, symbol, interval, first, last, warmup_*, missing}]}
-run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values, benchmark},
+screen(spec)          -> {passed, passing_grid, cells: [...], years, rules}   (see Screens)
+run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values, benchmark, benchmark_vol_target},
                           assets: [...], trades: [...], bias: {lookahead, warmup, coverage, survivorship}}
 spec = {strategy, symbols, source?, interval?, start?, end?, weights?, rebalance?, membership?,
         missing_data?, params?, offline?, data_dir?}
@@ -184,6 +185,27 @@ mise run platform -- walkforward ma_crossover SPY --start 2005-01-01 \
 - Web: fill in train/test under "Parameter sweep" on the backtest form. API:
   `POST /api/walk-forwards`. MCP: `run_walk_forward`, `get_walk_forward`.
 
+### Screens
+
+Every sweep cell is a trial, and every trial raises the bar for the rest. A screen runs a
+sweep's grid on synthetic histories first, to drop the settings that could never show an edge.
+It isn't a backtest, so it never counts as a trial. Send a sweep request for one ticker to
+`run_screen` (MCP) or `POST /api/screens`, and sweep the `passing_grid` it returns.
+
+The histories are made from the ticker's own bars in the requested range, never the lockbox:
+
+- **noise** (40 histories): the real moves in random order, each bar turned upside down or not
+  at random. Move sizes, gaps and calm and wild spells stay; there's nothing left to predict.
+- **trend, dip, slow_dip** (20 each): noise with a strong pattern planted in it. A drift that
+  switches direction, or a mispricing that halves every 5 or every 20 bars.
+
+A setting passes if, on noise, it closes at least `min_trades_per_year` trades a year (default 2)
+and shows alpha over vol-targeted buy & hold in at most 10% of the histories, and if it finds at
+least one planted pattern in half of its histories. The patterns' strengths are fixed, set so
+that textbook strategies find them (`engine/src/assetman/screen.py`). Passing says a setting is
+worth a trial, not that it has an edge; a strategy built for some other pattern can fail
+unfairly. At most 60 settings, a few seconds each.
+
 ### Universes
 
 ```sh
@@ -217,7 +239,8 @@ What a backtest assumes, and the params that control it:
   equities get about 252 periods a year, daily crypto 365, and intraday whatever trades.
   Durations in the stats are calendar time.
 - **Trades** are whole positions, from entry until fully closed, so rebalancing doesn't
-  inflate trade counts or win rate.
+  inflate trade counts or win rate. `trades` includes a position still open at the end;
+  `closed_trades` doesn't.
 - **Calendars:** each asset trades only on its own bars. A decision made while its market is
   closed (e.g. Saturday, for a stock in a crypto portfolio) fills at its next open.
 - **Costs matter at high turnover.** Hourly BTC `ma_crossover` makes about 230% with free
@@ -236,7 +259,12 @@ A run with several tickers is **one portfolio with shared cash**:
   targets on the first bar of each period. Sells execute before buys within a bar.
 - **Mixed feeds:** `binance:BTCUSDT` overrides the run's default source for one ticker.
   Each asset keeps its own calendar; valuation carries the last known price.
-- **Benchmark:** buy & hold of the same weights, with no fees and no rebalancing.
+- **Benchmarks:** buy & hold of the same weights, with no fees and no rebalancing; and
+  volatility-targeted buy & hold, which pays the run's fees and slippage and uses its
+  `target_vol` and `vol_window` (15% over 20 bars when it has no target). `beta`,
+  `alpha_pct` and `alpha_t` measure a run against the first, and the same names with
+  `_vol_target` against the second. Volatility targeting alone can beat plain buy & hold,
+  so only the second says whether the entries and exits add anything.
 - **Per-asset breakdown:** results list each asset's PnL, its contribution to the total return
   (these add up), trades, time in market, and its own buy & hold return.
 - `buy_and_hold` + weights + `rebalance` gives a static allocation, e.g. a monthly-rebalanced 60/40.
@@ -348,7 +376,7 @@ unless you mean to expose an unauthenticated server to your network:
 ### MCP
 
 Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and thinned equity),
-`list_backtests` (date filters; newest first, paged with `cursor`), `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
+`list_backtests` (date filters; newest first, paged with `cursor`), `run_screen`, `get_screen`, `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
 `get_universe`, `set_universe`, `list_series` (with refresh state), `ingest`, `refresh_data`,
 `list_dead_letters`,
 `retry_dead_letters`. Run results include the bias, selection and holdout reports. The

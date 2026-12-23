@@ -16,6 +16,7 @@
             [assetman.platform.refresh :as refresh]
             [assetman.platform.lockbox :as lockbox]
             [assetman.platform.schemas :as schemas]
+            [assetman.platform.screens :as screens]
             [assetman.platform.sweeps :as sweeps]
             [assetman.platform.universes :as universes]
             [assetman.platform.walkforward :as walkforward]
@@ -107,6 +108,11 @@ candidates.")
                       "trials_any_range counts the variants over all dates). DSR tests the Sharpe against "
                       "zero: metrics.beta, alpha_pct and alpha_t compare the run with buy & hold of the "
                       "same tickers (alpha_t is the t-statistic of its excess return, Newey-West). "
+                      "beta_vol_target, alpha_pct_vol_target and alpha_t_vol_target do the same against "
+                      "buy & hold with volatility targeting (the run's own target_vol, or 15% when it has "
+                      "none) and the run's costs, and sharpe_vol_target is that benchmark's Sharpe: the "
+                      "harder test, since volatility targeting alone can beat plain buy & hold. "
+                      "metrics.trades includes a position still open at the end; closed_trades doesn't. "
                       "Use `universe` for point-in-time membership. "
                       "Returns the stored result if an identical run "
                       "exists. If the run doesn't finish within wait_seconds, the status is "
@@ -192,6 +198,37 @@ candidates.")
                (or (sweeps/get-sweep sys id)
                    (throw (ex-info (str "no sweep " id) {:type :bad-request}))))}
 
+   {:name "run_screen"
+    :title "Screen a grid on synthetic data"
+    :description (str "Before a sweep: run the same request on synthetic histories made from the ticker's own "
+                      "bars, and learn which settings are worth a run on real data. Never counts as a trial "
+                      "for the deflated Sharpe; every sweep cell does. A setting passes if, on noise "
+                      "(the real moves shuffled, directions random), it closes at least min_trades_per_year "
+                      "trades a year and rarely shows alpha, and if it finds at least one strong pattern planted "
+                      "in the noise: a trend, a dip that recovers in days (dip) or in weeks (slow_dip). "
+                      "passing_grid is a grid whose every setting passed (null if none did): sweep that. "
+                      "cells has each setting's numbers and why it failed. Passing isn't evidence of an edge. "
+                      "One ticker, at most 60 settings; a few minutes. If not finished within wait_seconds, "
+                      "poll get_screen.")
+    :inputSchema (input-schema
+                  (-> schemas/ScreenRequest
+                      (mu/merge symbol-shorthand)
+                      (mu/merge [:map [:wait_seconds {:optional true :description "How long to wait (default 300)"}
+                                       [:int {:min 0 :max 600}]]])))
+    :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
+    :handler (fn [sys {:keys [wait_seconds] :as args}]
+               (screens/submit! sys (with-symbols (dissoc args :wait_seconds))
+                                {:wait-ms (* 1000 (or wait_seconds 300))}))}
+
+   {:name "get_screen"
+    :title "Get screen"
+    :description "A screen by id: status, the grid that passed, and every setting's numbers."
+    :inputSchema (input-schema [:map [:id :string]])
+    :annotations {:readOnlyHint true}
+    :handler (fn [sys {:keys [id]}]
+               (or (screens/get-screen sys id)
+                   (throw (ex-info (str "no screen " id) {:type :bad-request}))))}
+
    {:name "run_walk_forward"
     :title "Run walk-forward analysis"
     :description (str "Per fold: sweep `grid` on a train window, pick the best cell by select_by, run it on "
@@ -200,7 +237,10 @@ candidates.")
                       "counting folds), each fold's pick and the current pick (last fold, trained on the "
                       "latest window). Its selection report counts walk-forwards, not backtests (see scope). "
                       "metrics.alpha_t is the out-of-sample excess return's t-statistic against buy & hold "
-                      "(Newey-West), with beta and alpha_pct (annualized). "
+                      "(Newey-West), with beta and alpha_pct (annualized); alpha_t_vol_target, "
+                      "beta_vol_target and alpha_pct_vol_target are against volatility-targeted buy & hold "
+                      "with the run's costs. metrics.closed_trades counts the exits; metrics.trades also "
+                      "counts a position held across test windows once per window. "
                       "If not finished within wait_seconds, poll get_walk_forward.")
     :inputSchema (input-schema
                   (mu/merge (mu/merge schemas/WalkForwardRequest symbol-shorthand)

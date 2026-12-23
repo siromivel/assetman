@@ -132,11 +132,12 @@
 (defn list-sweeps [{:keys [catalog] :as sys} opts]
   (mapv #(dissoc (summarize sys %) :cells) (catalog/sweeps catalog opts)))
 
-(defn submit!
-  "Run `request` (a backtest request plus :grid) over every grid cell. Validates
-  and identifies all cells before queueing any. With :wait-ms, waits up to that
-  long in total. Returns the sweep with per-cell status/metrics."
-  [sys {:keys [grid] :as request} {:keys [wait-ms]}]
+(defn identify-grid
+  "Validate and identify every cell of `request` (a backtest request plus :grid) without
+  running any: {:spec the fixed part :grid normalized :jobs [backtests/identify's, one per
+  cell that would run] :cells [{:params swept :run id} or {:params swept :skipped why}]
+  :twins {swept params of a skipped duplicate -> those of the cell it repeats}}."
+  [sys {:keys [grid] :as request}]
   (let [grid (normalize-grid grid)
         cs (combos grid)
         _ (when (> (count cs) max-cells)
@@ -163,6 +164,7 @@
                             (if-let [first-job (and job (seen (:id job)))]
                               (let [moot (filter (:canonicalized job) swept)]
                                 [(conj acc {:combo (shown job)
+                                            :twin (shown first-job)
                                             :skipped (str "same backtest as " (cell-label (shown first-job))
                                                           (when (seq moot)
                                                             (str ": " (str/join ", " moot)
@@ -179,7 +181,16 @@
                     attempts)
         ;; values in grid order
         grid (mapv (fn [p] {:param p :values (vec (distinct (map #(get-in % [:params p]) cells)))}) swept)
-        spec (-> (:spec (first jobs)) (update :params #(apply dissoc % swept)))
+        spec (-> (:spec (first jobs)) (update :params #(apply dissoc % swept)))]
+    {:spec spec :grid grid :jobs (vec jobs) :cells cells
+     :twins (into {} (keep (fn [{:keys [combo twin]}] (when twin [combo twin]))) attempts)}))
+
+(defn submit!
+  "Run `request` (a backtest request plus :grid) over every grid cell. Validates
+  and identifies all cells before queueing any. With :wait-ms, waits up to that
+  long in total. Returns the sweep with per-cell status/metrics."
+  [sys request {:keys [wait-ms]}]
+  (let [{:keys [spec grid jobs cells]} (identify-grid sys request)
         id (backtests/content-id {:cells cells})]
     (catalog/put-sweep! (:catalog sys) {:id id :spec spec :grid grid :cells cells})
     (let [launched (mapv #(backtests/launch! sys %) (vals (into {} (map (juxt :id identity)) jobs)))]

@@ -12,6 +12,7 @@ leak out.
                            will read (for identity/ingest), and params to rewrite before
                            hashing it (see `canonical_changes`)
   run_backtest(spec)    -> {spec, metrics, stats, equity, assets, trades, bias}
+  screen(spec)          -> {passed, passing_grid, cells, years, rules}  (synthetic histories)
 
 spec keys:
   strategy     str              registered strategy name (required)
@@ -43,6 +44,7 @@ import pandas as pd
 import vectorbt as vbt
 
 from assetman import portfolio
+from assetman import screen as screening
 from assetman.data import DURATION, bar_times, load_ohlcv, synthetic_ohlcv
 from assetman.strategies import load_plugins, plugin_files
 from assetman.strategy import Data, Strategy, check_lookahead, check_settled, evaluate
@@ -347,20 +349,7 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
         exposure = raw.clip(lower=0.0)
         exposure = exposure.div(exposure.sum(axis=1).clip(lower=1.0), axis=0)  # no leverage
     if pp["target_vol"] > 0:
-        scale = pd.DataFrame(
-            {
-                s: portfolio.vol_scale(
-                    base_bars[s]["close"],
-                    pp["target_vol"],
-                    pp["vol_window"],
-                    portfolio.periods_per_year(base_bars[s].index),
-                )
-                .reindex(index)
-                .ffill()
-                for s in symbols
-            }
-        ).fillna(0.0)
-        exposure = exposure * scale
+        exposure = exposure * _vol_scales(base_bars, index, pp["target_vol"], pp["vol_window"])
     target = exposure.mul(weights, axis=1) if strat.kind == "signal" else exposure
     target = target.where(data.member, 0.0)
 
@@ -411,8 +400,31 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
         slippage=0.0,
         freq=portfolio.bar_freq(ri, fallback=FREQ[interval]),
     )
+    # Second benchmark: the same buy & hold, volatility-targeted, paying this run's costs. It's
+    # what a `buy_and_hold` run with these params would do. The run's own target_vol, or a
+    # standard one when it has none.
+    vt = (
+        (pp["target_vol"], pp["vol_window"])
+        if pp["target_vol"] > 0
+        else (portfolio.BENCHMARK_TARGET_VOL, portfolio.BENCHMARK_VOL_WINDOW)
+    )
+    vt_pf = portfolio.simulate(
+        close,
+        _vol_scales(base_bars, index, *vt).mul(weights, axis=1).where(data.member, 0.0).loc[ri],
+        open=data.open.loc[ri],
+        available=available,
+        execution=pp["execution"],
+        rebalance=spec.get("rebalance"),
+        band=pp["band"],
+        init_cash=pp["init_cash"],
+        fees=pp["fees"],
+        slippage=pp["slippage"],
+        freq=portfolio.bar_freq(ri, fallback=FREQ[interval]),
+    )
     equity = pf.value()
     benchmark = bench_pf.value()
+    vt_rets = vt_pf.returns()
+    ppy = portfolio.periods_per_year(ri)
     stats = pf.stats()
     bench_return = (benchmark.iloc[-1] / pp["init_cash"] - 1) * 100
     if "Benchmark Return [%]" in stats.index:
@@ -432,25 +444,102 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
             "metrics": _metrics(stats)
             | {
                 "benchmark_return_pct": bench_return,
-                "periods_per_year": portfolio.periods_per_year(ri),
+                # `trades` counts a position still open at the end; this doesn't
+                "closed_trades": int(pf.trades.closed.count()),
+                "periods_per_year": ppy,
                 # per-bar Sharpe and return moments, for probabilistic/deflated Sharpe
                 "sr_period": _sr(rets),
                 "skew": float(rets.skew()) if len(rets) > 2 else None,
                 "kurtosis": float(rets.kurt()) + 3.0 if len(rets) > 3 else None,
                 "n_obs": int(len(rets)),
             }
-            | vs_benchmark(rets, bench_pf.returns(), portfolio.periods_per_year(ri)),
+            | vs_benchmark(rets, bench_pf.returns(), ppy)
+            | {f"{k}_vol_target": v for k, v in vs_benchmark(rets, vt_rets, ppy).items()}
+            | {"sharpe_vol_target": _annualized(_sr(vt_rets), ppy)},
             "stats": [{"name": k, "value": v} for k, v in stats.items()],
             "equity": {
                 "index": [ts.isoformat() for ts in equity.index],
                 "values": equity.tolist(),
                 "benchmark": benchmark.tolist(),
+                "benchmark_vol_target": vt_pf.value().tolist(),
             },
             "assets": _assets(pf, close, available, target.loc[ri], weights, pp["init_cash"]),
             "trades": _trades(pf),
             "bias": _bias(spec, plans, lookahead, available, excluded, strat) | {"settle": settle},
         }
     )
+
+
+def screen(spec: dict[str, Any]) -> dict[str, Any]:
+    """Which settings of a grid are worth a run on real data (see assetman.screen): each is
+    run on synthetic histories made from the ticker's own bars in the spec's range.
+
+    `spec` is a backtest spec for one ticker, without `params`, plus `grid` ({param: values}),
+    `cells` ([{swept, params}]: the swept values and the full params of each setting to run),
+    `harmless` (swept values of combinations a sweep skips) and `min_trades_per_year`."""
+    symbols, interval = _spec_basics(spec)
+    if len(symbols) != 1:
+        raise ValueError(
+            "a screen takes one ticker: its histories are made from that ticker's bars"
+        )
+    if spec.get("membership"):
+        raise ValueError("a screen takes a ticker, not a universe")
+    min_trades = spec.get("min_trades_per_year")
+    min_trades = screening.MIN_TRADES_PER_YEAR if min_trades is None else float(min_trades)
+    cells = [make_strategy(spec["strategy"], c["params"]) for c in spec["cells"]]
+    # every setting's warmup fits in the longest
+    base = min(
+        (p for strat, _ in cells for p in _plan(spec, strat) if p.alias == "base" and p.bars),
+        key=lambda p: p.first,
+        default=None,
+    )
+    if base is None:
+        raise ValueError(f"no bars for {symbols[0]} in the requested range")
+    bars = _load(spec, [base])[0][base.ticker].dropna(subset=["open", "high", "low", "close"])
+    start = _ts(spec.get("start"))
+    run_index = bars.index if start is None else bars.index[bars.index >= start]
+    if len(run_index) < screening.MIN_BARS:
+        raise ValueError(
+            f"{len(run_index)} bars in the requested range; "
+            f"a screen needs at least {screening.MIN_BARS}"
+        )
+    recs = screening.run_cells(
+        cells,
+        bars,
+        interval=interval,
+        run_from=run_index[0],
+        vs_benchmark=vs_benchmark,
+        rebalance=spec.get("rebalance"),
+        histories=spec.get("histories"),
+    )
+    years = len(run_index) / (portfolio.periods_per_year(run_index) or 252.0)
+    out = [
+        {"params": c["swept"]} | screening.judge(rec, years, min_trades)
+        for c, rec in zip(spec["cells"], recs, strict=True)
+    ]
+    passed = [c["params"] for c in out if c["passed"]]
+    return _to_jsonable(
+        {
+            "passed": len(passed),
+            "failed": len(out) - len(passed),
+            "passing_grid": screening.passing_grid(
+                spec["grid"], passed, list(spec.get("harmless") or [])
+            ),
+            "years": round(years, 2),
+            "cells": out,
+            "rules": {
+                "min_trades_per_year": min_trades,
+                "max_noise_alpha": screening.MAX_FALSE_ALARMS,
+                "min_found": screening.MIN_FOUND,
+                "alpha_t": screening.ALPHA_T,
+            },
+        }
+    )
+
+
+# Residual variance, as a share of the run's, below which two return series are the same one:
+# rounding leaves about 1e-28, a single different fill far more.
+SAME_SERIES = 1e-20
 
 
 def vs_benchmark(rets, bench_rets, periods_per_year: float | None) -> dict[str, float | None]:
@@ -461,7 +550,8 @@ def vs_benchmark(rets, bench_rets, periods_per_year: float | None) -> dict[str, 
     volatility clustering and autocorrelated returns don't inflate it. alpha_t near 0
     says the run's excess over its market exposure is noise; it isn't deflated for the
     variants tried (see the selection report). None with fewer than 30 bars or a flat
-    benchmark. The platform stitches walk-forwards with the same formula."""
+    benchmark; alpha_t is None too when the run is the benchmark (what's left is rounding).
+    The platform stitches walk-forwards with the same formula."""
     none: dict[str, float | None] = {"beta": None, "alpha_pct": None, "alpha_t": None}
     y = np.asarray(rets, dtype=float)
     x = np.asarray(bench_rets, dtype=float)
@@ -473,7 +563,9 @@ def vs_benchmark(rets, bench_rets, periods_per_year: float | None) -> dict[str, 
     X = np.column_stack([np.ones(n), x])
     inv = np.linalg.inv(X.T @ X)
     b = inv @ X.T @ y
-    u = X * (y - X @ b)[:, None]
+    resid = y - X @ b
+    same = resid.var() <= SAME_SERIES * y.var()
+    u = X * resid[:, None]
     s = u.T @ u
     lags = int(4 * (n / 100) ** (2 / 9))
     for lag in range(1, lags + 1):
@@ -483,8 +575,27 @@ def vs_benchmark(rets, bench_rets, periods_per_year: float | None) -> dict[str, 
     return {
         "beta": float(b[1]),
         "alpha_pct": float(b[0] * periods_per_year * 100) if periods_per_year else None,
-        "alpha_t": float(b[0] / math.sqrt(var_alpha)) if var_alpha > 0 else None,
+        "alpha_t": float(b[0] / math.sqrt(var_alpha)) if var_alpha > 0 and not same else None,
     }
+
+
+def _vol_scales(base_bars, index: pd.DatetimeIndex, target_vol: float, window: int) -> pd.DataFrame:
+    """Each asset's volatility-targeting multiplier (portfolio.vol_scale, on its own bars), on
+    the run's bars. 0 until `window` returns are known."""
+    return pd.DataFrame(
+        {
+            s: portfolio.vol_scale(
+                bars["close"], target_vol, window, portfolio.periods_per_year(bars.index)
+            )
+            .reindex(index)
+            .ffill()
+            for s, bars in base_bars.items()
+        }
+    ).fillna(0.0)
+
+
+def _annualized(sr: float | None, periods_per_year: float | None) -> float | None:
+    return sr * math.sqrt(periods_per_year) if sr is not None and periods_per_year else None
 
 
 def _sr(rets: pd.Series) -> float | None:
