@@ -16,6 +16,7 @@
             [assetman.platform.refresh :as refresh]
             [assetman.platform.lockbox :as lockbox]
             [assetman.platform.schemas :as schemas]
+            [assetman.platform.screens :as screens]
             [assetman.platform.sweeps :as sweeps]
             [assetman.platform.universes :as universes]
             [assetman.platform.walkforward :as walkforward]
@@ -196,6 +197,37 @@ candidates.")
     :handler (fn [sys {:keys [id]}]
                (or (sweeps/get-sweep sys id)
                    (throw (ex-info (str "no sweep " id) {:type :bad-request}))))}
+
+   {:name "run_screen"
+    :title "Screen a grid on synthetic data"
+    :description (str "Before a sweep: run the same request on synthetic histories made from the ticker's own "
+                      "bars, and learn which settings are worth a run on real data. Never counts as a trial "
+                      "for the deflated Sharpe; every sweep cell does. A setting passes if, on noise "
+                      "(the real moves shuffled, directions random), it closes at least min_trades_per_year "
+                      "trades a year and rarely shows alpha, and if it finds at least one strong pattern planted "
+                      "in the noise: a trend, a dip that recovers in days (dip) or in weeks (slow_dip). "
+                      "passing_grid is a grid whose every setting passed (null if none did): sweep that. "
+                      "cells has each setting's numbers and why it failed. Passing isn't evidence of an edge. "
+                      "One ticker, at most 60 settings; a few minutes. If not finished within wait_seconds, "
+                      "poll get_screen.")
+    :inputSchema (input-schema
+                  (-> schemas/ScreenRequest
+                      (mu/merge symbol-shorthand)
+                      (mu/merge [:map [:wait_seconds {:optional true :description "How long to wait (default 300)"}
+                                       [:int {:min 0 :max 600}]]])))
+    :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
+    :handler (fn [sys {:keys [wait_seconds] :as args}]
+               (screens/submit! sys (with-symbols (dissoc args :wait_seconds))
+                                {:wait-ms (* 1000 (or wait_seconds 300))}))}
+
+   {:name "get_screen"
+    :title "Get screen"
+    :description "A screen by id: status, the grid that passed, and every setting's numbers."
+    :inputSchema (input-schema [:map [:id :string]])
+    :annotations {:readOnlyHint true}
+    :handler (fn [sys {:keys [id]}]
+               (or (screens/get-screen sys id)
+                   (throw (ex-info (str "no screen " id) {:type :bad-request}))))}
 
    {:name "run_walk_forward"
     :title "Run walk-forward analysis"

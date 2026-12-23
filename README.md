@@ -32,6 +32,7 @@ The platform talks to the engine only through **one small contract**:
 describe_strategies() -> [{name, kind, doc, params: [{name, type, default, doc?, min?, max?, choices?}]}]
 code_version()        -> str
 plan(spec)            -> {series: [{alias, ticker, source, symbol, interval, first, last, warmup_*, missing}]}
+screen(spec)          -> {passed, passing_grid, cells: [...], years, rules}   (see Screens)
 run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values, benchmark, benchmark_vol_target},
                           assets: [...], trades: [...], bias: {lookahead, warmup, coverage, survivorship}}
 spec = {strategy, symbols, source?, interval?, start?, end?, weights?, rebalance?, membership?,
@@ -183,6 +184,27 @@ mise run platform -- walkforward ma_crossover SPY --start 2005-01-01 \
   analysis, since finished runs are reused. At most 40 folds and 5,000 backtests.
 - Web: fill in train/test under "Parameter sweep" on the backtest form. API:
   `POST /api/walk-forwards`. MCP: `run_walk_forward`, `get_walk_forward`.
+
+### Screens
+
+Every sweep cell is a trial, and every trial raises the bar for the rest. A screen runs a
+sweep's grid on synthetic histories first, to drop the settings that could never show an edge.
+It isn't a backtest, so it never counts as a trial. Send a sweep request for one ticker to
+`run_screen` (MCP) or `POST /api/screens`, and sweep the `passing_grid` it returns.
+
+The histories are made from the ticker's own bars in the requested range, never the lockbox:
+
+- **noise** (40 histories): the real moves in random order, each bar turned upside down or not
+  at random. Move sizes, gaps and calm and wild spells stay; there's nothing left to predict.
+- **trend, dip, slow_dip** (20 each): noise with a strong pattern planted in it. A drift that
+  switches direction, or a mispricing that halves every 5 or every 20 bars.
+
+A setting passes if, on noise, it closes at least `min_trades_per_year` trades a year (default 2)
+and shows alpha over vol-targeted buy & hold in at most 10% of the histories, and if it finds at
+least one planted pattern in half of its histories. The patterns' strengths are fixed, set so
+that textbook strategies find them (`engine/src/assetman/screen.py`). Passing says a setting is
+worth a trial, not that it has an edge; a strategy built for some other pattern can fail
+unfairly. At most 60 settings, a few seconds each.
 
 ### Universes
 
@@ -354,7 +376,7 @@ unless you mean to expose an unauthenticated server to your network:
 ### MCP
 
 Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and thinned equity),
-`list_backtests` (date filters; newest first, paged with `cursor`), `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
+`list_backtests` (date filters; newest first, paged with `cursor`), `run_screen`, `get_screen`, `run_sweep`, `get_sweep`, `run_walk_forward`, `get_walk_forward`, `get_lockbox`, `evaluate_holdout`, `list_universes`,
 `get_universe`, `set_universe`, `list_series` (with refresh state), `ingest`, `refresh_data`,
 `list_dead_letters`,
 `retry_dead_letters`. Run results include the bias, selection and holdout reports. The

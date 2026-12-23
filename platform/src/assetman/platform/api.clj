@@ -13,8 +13,10 @@
             [assetman.platform.lockbox :as lockbox]
             [assetman.platform.mcp :as mcp]
             [assetman.platform.refresh :as refresh]
-            [assetman.platform.schemas :refer [BacktestRequest IngestRequest LockboxRequest RunFilters SweepRequest
-                                               UniverseRequest WalkForwardRequest]]
+            [assetman.platform.schemas :refer [BacktestRequest IngestRequest LockboxRequest RunFilters
+                                               ScreenRequest SweepRequest UniverseRequest
+                                               WalkForwardRequest]]
+            [assetman.platform.screens :as screens]
             [assetman.platform.sweeps :as sweeps]
             [assetman.platform.universes :as universes]
             [assetman.platform.walkforward :as walkforward]
@@ -135,6 +137,26 @@
                        (if-let [sw (sweeps/get-sweep sys id)]
                          (ok (sweep-view sw))
                          {:status 404 :body {:error (str "no sweep " id)}}))}}]
+
+    ["/screens"
+     {:post {:summary "Run a grid on synthetic histories, to drop settings before a sweep"
+             :description (str "Histories are made from the ticker's own bars; nothing counts as a trial. "
+                               "`passing_grid` is a grid whose every setting passed. 202 while running.")
+             :tags #{"screens"}
+             :parameters {:body (conj ScreenRequest Wait)}
+             :handler (fn [{{body :body} :parameters}]
+                        (let [s (screens/submit! sys (dissoc body :wait) {:wait-ms (* 1000 (:wait body 0))})]
+                          {:status (if (#{"done" "failed"} (:status s)) 200 202)
+                           :body (assoc s :links {:self (str "/api/screens/" (:id s))})}))}}]
+
+    ["/screens/:id"
+     {:get {:summary "One screen: status, passing grid, and every setting's numbers"
+            :tags #{"screens"}
+            :parameters {:path [:map [:id :string]]}
+            :handler (fn [{{{:keys [id]} :path} :parameters}]
+                       (if-let [s (screens/get-screen sys id)]
+                         (ok s)
+                         {:status 404 :body {:error (str "no screen " id)}}))}}]
 
     ["/walk-forwards"
      {:get {:summary "Walk-forward analyses, most recently requested first"

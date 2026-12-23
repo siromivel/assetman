@@ -62,6 +62,14 @@
       cells TEXT NOT NULL,             -- JSON [{params: {swept param: value}, run: backtest id}]
       created_at TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 1, last_requested_at TEXT NOT NULL)"
    "CREATE INDEX IF NOT EXISTS sweeps_recent ON sweeps (last_requested_at)"
+   ;; Screens: a grid run on synthetic histories. Not backtests, so never trials.
+   "CREATE TABLE IF NOT EXISTS screens (
+      id TEXT PRIMARY KEY, strategy TEXT NOT NULL, symbols TEXT NOT NULL, source TEXT, interval TEXT,
+      spec TEXT NOT NULL, grid TEXT NOT NULL,
+      status TEXT NOT NULL,            -- queued | running | done | failed
+      result TEXT, error TEXT, worker TEXT,
+      created_at TEXT NOT NULL, finished_at TEXT, requests INTEGER NOT NULL DEFAULT 1,
+      last_requested_at TEXT NOT NULL)"
    ;; Walk-forward analyses: per fold, a train-window sweep and a test run of its pick.
    "CREATE TABLE IF NOT EXISTS walk_forwards (
       id TEXT PRIMARY KEY, strategy TEXT NOT NULL, symbols TEXT NOT NULL, source TEXT, interval TEXT,
@@ -509,6 +517,43 @@
         :else
         (do (jdbc/execute! tx ["UPDATE backtests SET requests=requests+1, last_requested_at=? WHERE id=?" ts id])
             {:row (backtest tx id) :enqueue? false})))))
+
+(defn screen [ds id]
+  (when-let [row (jdbc/execute-one! ds ["SELECT * FROM screens WHERE id=?" id] opts)]
+    (reduce (fn [r k] (update r k #(some-> % (json/read-value json/keyword-keys-object-mapper))))
+            row [:symbols :spec :grid :result])))
+
+(defn claim-screen!
+  "Register a request for screen `id`, as claim-backtest! does: {:row .. :enqueue? bool}."
+  [ds {:keys [id spec grid worker]}]
+  (jdbc/with-transaction [tx ds]
+    (let [existing (screen tx id)
+          ts (now)]
+      (cond
+        (nil? existing)
+        (do (jdbc/execute! tx ["INSERT INTO screens (id, strategy, symbols, source, interval, spec, grid, status,
+                                worker, created_at, last_requested_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)"
+                               id (:strategy spec) (json/write-value-as-string (:symbols spec)) (:source spec)
+                               (:interval spec) (json/write-value-as-string spec)
+                               (json/write-value-as-string grid) worker ts ts])
+            {:row (screen tx id) :enqueue? true})
+
+        (or (= "failed" (:status existing)) (orphaned? existing))
+        (do (jdbc/execute! tx ["UPDATE screens SET status='queued', error=NULL, requests=requests+1,
+                                last_requested_at=?, worker=? WHERE id=?" ts worker id])
+            {:row (screen tx id) :enqueue? true})
+
+        :else
+        (do (jdbc/execute! tx ["UPDATE screens SET requests=requests+1, last_requested_at=? WHERE id=?" ts id])
+            {:row existing :enqueue? false})))))
+
+(defn screen-started! [ds id]
+  (jdbc/execute! ds ["UPDATE screens SET status='running' WHERE id=?" id]))
+
+(defn screen-finished! [ds id {:keys [status result error]}]
+  (jdbc/execute! ds ["UPDATE screens SET status=?, result=?, error=?, finished_at=? WHERE id=?"
+                     status (some-> result json/write-value-as-string) error (now) id]))
 
 (defn backtest-started! [ds id]
   (jdbc/execute! ds ["UPDATE backtests SET status='running', started_at=? WHERE id=?" (now) id]))

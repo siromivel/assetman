@@ -89,6 +89,13 @@
 (def SweepRequest
   (conj BacktestRequest [:grid Grid]))
 
+(def ScreenRequest
+  (conj SweepRequest
+        [:min_trades_per_year
+         {:optional true
+          :description "Closed trades a year a setting needs on noise to pass (default 2)"}
+         [:and number? [:>= 0]]]))
+
 (def LockboxRequest
   [:map
    [:start [:string {:description "First day of the holdout (YYYY-MM-DD); bars from then on are hidden from research"}]]

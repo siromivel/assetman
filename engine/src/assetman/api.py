@@ -12,6 +12,7 @@ leak out.
                            will read (for identity/ingest), and params to rewrite before
                            hashing it (see `canonical_changes`)
   run_backtest(spec)    -> {spec, metrics, stats, equity, assets, trades, bias}
+  screen(spec)          -> {passed, passing_grid, cells, years, rules}  (synthetic histories)
 
 spec keys:
   strategy     str              registered strategy name (required)
@@ -43,6 +44,7 @@ import pandas as pd
 import vectorbt as vbt
 
 from assetman import portfolio
+from assetman import screen as screening
 from assetman.data import DURATION, bar_times, load_ohlcv, synthetic_ohlcv
 from assetman.strategies import load_plugins, plugin_files
 from assetman.strategy import Data, Strategy, check_lookahead, check_settled, evaluate
@@ -464,6 +466,73 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
             "assets": _assets(pf, close, available, target.loc[ri], weights, pp["init_cash"]),
             "trades": _trades(pf),
             "bias": _bias(spec, plans, lookahead, available, excluded, strat) | {"settle": settle},
+        }
+    )
+
+
+def screen(spec: dict[str, Any]) -> dict[str, Any]:
+    """Which settings of a grid are worth a run on real data (see assetman.screen): each is
+    run on synthetic histories made from the ticker's own bars in the spec's range.
+
+    `spec` is a backtest spec for one ticker, without `params`, plus `grid` ({param: values}),
+    `cells` ([{swept, params}]: the swept values and the full params of each setting to run),
+    `harmless` (swept values of combinations a sweep skips) and `min_trades_per_year`."""
+    symbols, interval = _spec_basics(spec)
+    if len(symbols) != 1:
+        raise ValueError(
+            "a screen takes one ticker: its histories are made from that ticker's bars"
+        )
+    if spec.get("membership"):
+        raise ValueError("a screen takes a ticker, not a universe")
+    min_trades = spec.get("min_trades_per_year")
+    min_trades = screening.MIN_TRADES_PER_YEAR if min_trades is None else float(min_trades)
+    cells = [make_strategy(spec["strategy"], c["params"]) for c in spec["cells"]]
+    # every setting's warmup fits in the longest
+    base = min(
+        (p for strat, _ in cells for p in _plan(spec, strat) if p.alias == "base" and p.bars),
+        key=lambda p: p.first,
+        default=None,
+    )
+    if base is None:
+        raise ValueError(f"no bars for {symbols[0]} in the requested range")
+    bars = _load(spec, [base])[0][base.ticker].dropna(subset=["open", "high", "low", "close"])
+    start = _ts(spec.get("start"))
+    run_index = bars.index if start is None else bars.index[bars.index >= start]
+    if len(run_index) < screening.MIN_BARS:
+        raise ValueError(
+            f"{len(run_index)} bars in the requested range; "
+            f"a screen needs at least {screening.MIN_BARS}"
+        )
+    recs = screening.run_cells(
+        cells,
+        bars,
+        interval=interval,
+        run_from=run_index[0],
+        vs_benchmark=vs_benchmark,
+        rebalance=spec.get("rebalance"),
+        histories=spec.get("histories"),
+    )
+    years = len(run_index) / (portfolio.periods_per_year(run_index) or 252.0)
+    out = [
+        {"params": c["swept"]} | screening.judge(rec, years, min_trades)
+        for c, rec in zip(spec["cells"], recs, strict=True)
+    ]
+    passed = [c["params"] for c in out if c["passed"]]
+    return _to_jsonable(
+        {
+            "passed": len(passed),
+            "failed": len(out) - len(passed),
+            "passing_grid": screening.passing_grid(
+                spec["grid"], passed, list(spec.get("harmless") or [])
+            ),
+            "years": round(years, 2),
+            "cells": out,
+            "rules": {
+                "min_trades_per_year": min_trades,
+                "max_noise_alpha": screening.MAX_FALSE_ALARMS,
+                "min_found": screening.MIN_FOUND,
+                "alpha_t": screening.ALPHA_T,
+            },
         }
     )
 
