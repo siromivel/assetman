@@ -9,8 +9,9 @@ leak out.
                              params: [{name, type, default, doc?, min?, max?, choices?}]}]
   code_version()        -> str   hash of engine + user strategy source and key library versions
   plan(spec)            -> {series: [...], canonical_params: {...}}  the exact bars a run
-                           will read (for identity/ingest), and params to rewrite before
-                           hashing it (see `canonical_changes`)
+                           will read (for identity/ingest), the T-bill yields its cash
+                           earns included, and params to rewrite before hashing it
+                           (see `canonical_changes`)
   run_backtest(spec)    -> {spec, metrics, stats, equity, assets, trades, bias}
   screen(spec)          -> {passed, passing_grid, cells, years, rules}  (synthetic histories)
 
@@ -35,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -43,7 +45,7 @@ import numpy as np
 import pandas as pd
 import vectorbt as vbt
 
-from assetman import portfolio
+from assetman import cash, portfolio
 from assetman import screen as screening
 from assetman.data import DURATION, bar_times, load_ohlcv, synthetic_ohlcv
 from assetman.strategies import load_plugins, plugin_files
@@ -240,13 +242,33 @@ def _plan(spec: dict[str, Any], strat: Strategy) -> list[SeriesPlan]:
     return plans
 
 
+def _cash_plan(spec: dict[str, Any], plans: list[SeriesPlan]) -> SeriesPlan | None:
+    """The T-bill yields the run's cash earns (see assetman.cash). None on synthetic prices, or
+    when no ticker has a bar in range."""
+    if spec.get("offline"):
+        return None
+    times = _times(spec, cash.SOURCE, cash.SYMBOL, cash.INTERVAL)
+    key = ("cash", cash.SYMBOL, cash.SOURCE, cash.SYMBOL, cash.INTERVAL)
+    if len(times) == 0:
+        return SeriesPlan(*key, None, None, 0, 0, 0, True)
+    base = [p for p in plans if p.alias == "base" and p.first is not None]
+    if not base:
+        return None
+    first, start = min(p.first for p in base), _ts(spec.get("start"))
+    last = max(p.last for p in base)
+    used = cash.span(times, first if start is None else min(max(first, start), last), last)
+    return SeriesPlan(*key, used[0], used[-1], len(used), 0, 0, False)
+
+
 def plan(spec: dict[str, Any]) -> dict[str, Any]:
     """The exact series and bar ranges a run of `spec` would read (warmup included,
     still-forming bars excluded). The platform fingerprints these ranges for run
     identity and ingests any series marked missing."""
     strat, _ = make_strategy(spec["strategy"], spec.get("params"))
+    plans = _plan(spec, strat)
+    bills = _cash_plan(spec, plans)
     return {
-        "series": [p.to_json() for p in _plan(spec, strat)],
+        "series": [p.to_json() for p in [*plans, *([bills] if bills else [])]],
         "canonical_params": canonical_changes(strat),
     }
 
@@ -308,6 +330,7 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
     strat, pp = make_strategy(spec["strategy"], spec.get("params"))
     symbols, interval = _spec_basics(spec)
     plans = _plan(spec, strat)
+    bills = _cash_plan(spec, plans)
 
     missing = sorted({p.ticker for p in plans if p.missing})
     excluded: list[str] = []
@@ -323,6 +346,11 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
         symbols = [s for s in symbols if s not in missing]
         if not symbols:
             raise ValueError("no ticker has stored data")
+    if bills and bills.missing:
+        raise FileNotFoundError(
+            f"no stored bars for {bills.source}/{bills.interval}/{bills.symbol} (T-bill yields, "
+            "what idle cash earns); ingest first"
+        )
 
     base_bars, extra_bars = _load(spec, plans)
     empty = [s for s in symbols if s not in base_bars or base_bars[s].empty]
@@ -373,7 +401,16 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
     )
     close = data.close.where(data.available).loc[ri]
     available = data.available.loc[ri]
-    pf = portfolio.simulate(
+    freq = portfolio.bar_freq(ri, fallback=FREQ[interval])
+    # Idle cash earns the T-bill yield, in the run and in both benchmarks; every ratio is over it.
+    rf = np.zeros(len(ri))
+    if bills:
+        span = (bills.first, bills.last, spec.get("data_dir"))
+        rate = load_ohlcv(bills.symbol, bills.source, bills.interval, *span)["close"]
+        rf = cash.accrual(rate, ri)
+    growth = np.cumprod(1 + rf)
+    trade = partial(
+        portfolio.simulate,
         close,
         target.loc[ri],
         open=data.open.loc[ri],
@@ -384,8 +421,11 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
         init_cash=pp["init_cash"],
         fees=pp["fees"],
         slippage=pp["slippage"],
-        freq=portfolio.bar_freq(ri, fallback=FREQ[interval]),
+        freq=freq,
     )
+    pf = trade(cash_growth=growth)
+    # The trades and each asset's PnL are in money, so they come from a run without interest.
+    traded = trade() if rf.any() else pf
     # Benchmark: buy & hold of the same weights (members only), no costs, no rebalancing.
     bench_pf = portfolio.simulate(
         close,
@@ -398,7 +438,8 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
         init_cash=pp["init_cash"],
         fees=0.0,
         slippage=0.0,
-        freq=portfolio.bar_freq(ri, fallback=FREQ[interval]),
+        freq=freq,
+        cash_growth=growth,
     )
     # Second benchmark: the same buy & hold, volatility-targeted, paying this run's costs. It's
     # what a `buy_and_hold` run with these params would do. The run's own target_vol, or a
@@ -419,17 +460,19 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
         init_cash=pp["init_cash"],
         fees=pp["fees"],
         slippage=pp["slippage"],
-        freq=portfolio.bar_freq(ri, fallback=FREQ[interval]),
+        freq=freq,
+        cash_growth=growth,
     )
-    equity = pf.value()
-    benchmark = bench_pf.value()
-    vt_rets = vt_pf.returns()
+    equity, benchmark, vt_equity = (p.value() * growth for p in (pf, bench_pf, vt_pf))
+    # Returns over cash: priced in it, a portfolio's return is what it made beyond it.
+    rets, bench_rets, vt_rets = (p.returns() for p in (pf, bench_pf, vt_pf))
     ppy = portfolio.periods_per_year(ri)
-    stats = pf.stats()
+    stats = traded.stats()
+    if rf.any():
+        cash.restate(stats, equity, rets, pp["init_cash"], freq)
     bench_return = (benchmark.iloc[-1] / pp["init_cash"] - 1) * 100
     if "Benchmark Return [%]" in stats.index:
         stats["Benchmark Return [%]"] = bench_return
-    rets = pf.returns()
 
     params = strat.canonical_params() | pp
     return _to_jsonable(
@@ -445,15 +488,16 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
             | {
                 "benchmark_return_pct": bench_return,
                 # `trades` counts a position still open at the end; this doesn't
-                "closed_trades": int(pf.trades.closed.count()),
+                "closed_trades": int(traded.trades.closed.count()),
                 "periods_per_year": ppy,
-                # per-bar Sharpe and return moments, for probabilistic/deflated Sharpe
+                # per-bar Sharpe and moments of the excess return, for probabilistic/deflated Sharpe
                 "sr_period": _sr(rets),
                 "skew": float(rets.skew()) if len(rets) > 2 else None,
                 "kurtosis": float(rets.kurt()) + 3.0 if len(rets) > 3 else None,
                 "n_obs": int(len(rets)),
             }
-            | vs_benchmark(rets, bench_pf.returns(), ppy)
+            | cash.metrics(pf, traded, growth, ppy)
+            | vs_benchmark(rets, bench_rets, ppy)
             | {f"{k}_vol_target": v for k, v in vs_benchmark(rets, vt_rets, ppy).items()}
             | {"sharpe_vol_target": _annualized(_sr(vt_rets), ppy)},
             "stats": [{"name": k, "value": v} for k, v in stats.items()],
@@ -461,10 +505,11 @@ def run_backtest(spec: dict[str, Any]) -> dict[str, Any]:
                 "index": [ts.isoformat() for ts in equity.index],
                 "values": equity.tolist(),
                 "benchmark": benchmark.tolist(),
-                "benchmark_vol_target": vt_pf.value().tolist(),
+                "benchmark_vol_target": vt_equity.tolist(),
+                "cash": (growth * pp["init_cash"]).tolist(),
             },
-            "assets": _assets(pf, close, available, target.loc[ri], weights, pp["init_cash"]),
-            "trades": _trades(pf),
+            "assets": _assets(traded, close, available, target.loc[ri], weights, pp["init_cash"]),
+            "trades": _trades(traded),
             "bias": _bias(spec, plans, lookahead, available, excluded, strat) | {"settle": settle},
         }
     )
@@ -543,7 +588,7 @@ SAME_SERIES = 1e-20
 
 
 def vs_benchmark(rets, bench_rets, periods_per_year: float | None) -> dict[str, float | None]:
-    """The run's per-bar returns regressed on the benchmark's (buy & hold of the same
+    """The run's per-bar returns over cash regressed on the benchmark's (buy & hold of the same
     weights): `beta`, the intercept annualized in percent (`alpha_pct`), and its
     t-statistic (`alpha_t`) with Newey-West standard errors (Bartlett kernel, lag
     floor(4 (n/100)^(2/9)), no small-sample correction, as statsmodels' HAC), so

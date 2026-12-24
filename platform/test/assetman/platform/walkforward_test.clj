@@ -118,6 +118,44 @@
         (is (nil? (:benchmark_vol_target equity)))
         (is (number? (:sharpe metrics)))))))
 
+(deftest stitched-ratios-are-over-what-cash-earned
+  (let [[ys xs] (series 500)
+        curve (fn [rets] (vec (rest (reductions (fn [v r] (* v (+ 1.0 r))) 10000.0 rets))))
+        rf 0.0002
+        with-cash (fn [rets] (map #(- (* (+ 1.0 %) (+ 1.0 rf)) 1.0) rets))
+        fold (fn [from to invested]
+               {:equity {:index (mapv str (range from to))
+                         :values (curve (with-cash (subvec ys from to)))
+                         :benchmark (curve (with-cash (subvec xs from to)))
+                         :benchmark_vol_target (curve (with-cash (subvec xs from to)))
+                         :cash (curve (repeat (- to from) rf))}
+                :metrics {:periods_per_year 252.0 :invested_pct invested}})
+        folds [(fold 0 200 10.0) (fold 200 500 60.0)]
+        {:keys [equity metrics]} (wf/stitch folds 10000)
+        plain (:metrics (wf/stitch [{:equity {:index (:index equity) :values (curve ys) :benchmark (curve xs)}
+                                     :metrics {:periods_per_year 252.0}}]
+                                   10000))]
+    (testing "the numbers of the returns over cash"
+      (doseq [k [:sharpe :sortino :sr_period :alpha_t :alpha_pct :beta]]
+        (is (rel-close? (k plain) (k metrics) 1e-6) k))
+      (is (rel-close? 32.8415787798484 (:alpha_t_vol_target metrics) 1e-6)))
+    (testing "returns are in money, interest included"
+      (is (> (:total_return_pct metrics) (:total_return_pct plain)))
+      (is (rel-close? (* 100 (- (Math/pow (+ 1 rf) 252) 1)) (:risk_free_pct metrics) 1e-9))
+      (is (rel-close? 40.0 (:invested_pct metrics) 1e-9) "weighted by the folds' bars")
+      (is (= 500 (count (:cash equity)))))
+    (testing "all in cash: no ratio at all, not one made of rounding"
+      (let [c (curve (repeat 300 rf))
+            idle {:equity {:index (mapv str (range 300)) :values c :benchmark c :cash c}
+                  :metrics {:periods_per_year 252.0}}
+            m (:metrics (wf/stitch [idle idle] 10000))]
+        (is (= [nil nil nil] (map m [:sharpe :sortino :alpha_t])))
+        (is (rel-close? (:risk_free_pct m) (:annual_return_pct m) 1e-9))))
+    (testing "one fold without the curve: none counts its interest as risk-free"
+      (let [m (:metrics (wf/stitch (update-in folds [0 :equity] dissoc :cash) 10000))]
+        (is (nil? (:risk_free_pct m)))
+        (is (> (:sharpe m) (:sharpe metrics)))))))
+
 (deftest stitched-sortino-counts-folds-without-trades
   ;; the second fold never traded, so its own Sortino is nil: the stitched one still
   ;; counts its flat days. 7.3833 is vectorbt's sortino_ratio for these five returns
@@ -199,6 +237,19 @@
     (testing "listings keep the stored metrics"
       (is (= {:sharpe 99.0} (:metrics (first (wf/list-walk-forwards sys {}))))))))
 
+(deftest a-repeated-walk-forward-is-one-trial
+  (let [state (stub/new-state)
+        sys (seeded-system state)
+        family #(catalog/walk-forward-family (:catalog sys) {:strategy "ma_crossover" :symbols ["SPY"]
+                                                             :interval "1d" :source "yahoo"})
+        a (wf/submit! sys req {:wait-ms 20000})]
+    (swap! state assoc :version "v2")
+    (let [b (wf/submit! sys req {:wait-ms 20000})]
+      (is (not= (:id a) (:id b)) "a new engine, so a new analysis")
+      (is (= [(:id b)] (map :id (family))) "the newest stands for both"))
+    (wf/submit! sys (assoc req :grid {:fast [5 15]}) {:wait-ms 20000})
+    (is (= 2 (count (family))) "another grid is another trial")))
+
 (deftest walk-forwards-leave-full-range-sweeps-alone
   (let [sys (seeded-system)
         sweep {:strategy "ma_crossover" :symbols ["SPY"] :grid {:fast [5 10 15]}
@@ -214,7 +265,9 @@
 (deftest fold-outcomes-add-up
   (let [fold (fn [ret trades] {:test ["a" "b"] :pick {:run "x"} :test_status "done"
                                :test_metrics {:total_return_pct ret :trades trades}})
-        folds (concat (repeat 9 (fold 1.5 2)) (repeat 4 (fold -0.5 1))
+        over (fn [ret yield] (-> (fold ret 1) (update :test_metrics assoc :annual_return_pct ret :risk_free_pct yield)))
+        folds (concat (repeat 8 (fold 1.5 2)) (repeat 3 (fold -0.5 1))
+                      [(over 4.0 1.0) (over 4.0 5.0)] ; the second made less than cash did
                       [(fold 0.0 0)
                        (fold 0.0 2)
                        {:test ["a" "b"] :pick nil}

@@ -33,7 +33,8 @@ describe_strategies() -> [{name, kind, doc, params: [{name, type, default, doc?,
 code_version()        -> str
 plan(spec)            -> {series: [{alias, ticker, source, symbol, interval, first, last, warmup_*, missing}]}
 screen(spec)          -> {passed, passing_grid, cells: [...], years, rules}   (see Screens)
-run_backtest(spec)    -> {spec, metrics, stats: [{name, value}], equity: {index, values, benchmark, benchmark_vol_target},
+run_backtest(spec)    -> {spec, metrics, stats: [{name, value}],
+                          equity: {index, values, benchmark, benchmark_vol_target, cash},
                           assets: [...], trades: [...], bias: {lookahead, warmup, coverage, survivorship}}
 spec = {strategy, symbols, source?, interval?, start?, end?, weights?, rebalance?, membership?,
         missing_data?, params?, offline?, data_dir?}
@@ -172,14 +173,15 @@ mise run platform -- walkforward ma_crossover SPY --start 2005-01-01 \
   and how much of it survived, every fold's pick (stable picks are a good sign), and a
   deflated Sharpe over the walk-forwards tried on the same data.
 - `fold_counts` counts the folds, the ones with a test window, and how those came out:
-  `positive`, `negative`, `flat`, `no_trade`, `no_pick` (no train cell had the selection
-  metric, so nothing was tested) and `unfinished`. The outcomes add up to `test_folds`.
+  `positive` (it beat T-bills), `negative`, `flat`, `no_trade`, `no_pick` (no train cell had
+  the selection metric, so nothing was tested) and `unfinished`. The outcomes add up to
+  `test_folds`.
 - The last fold has no test window: it trains on the most recent data, and its pick is the
   configuration you'd trade now and the one to evaluate on the lockbox.
 - Each train window is an ordinary sweep (linked, with its heatmap) and each test window an
   ordinary backtest marked `walk_forward`. Test runs don't count as variants tried and have
   no `selection` report, since nothing was chosen on their data. The walk-forward's own
-  report counts walk-forwards, over any dates.
+  report counts walk-forwards, over any dates, each once however often it was rerun.
 - It runs in the background. Submitting the same request again resumes an interrupted
   analysis, since finished runs are reused. At most 40 folds and 5,000 backtests.
 - Web: fill in train/test under "Parameter sweep" on the backtest form. API:
@@ -255,6 +257,15 @@ A run with several tickers is **one portfolio with shared cash**:
   to sum to 1, so `SPY=60, TLT=40` is the same run as `SPY=0.6, TLT=0.4`.
 - **Sleeves:** while the strategy is long an asset, the portfolio holds that asset's weight of
   its total value in it. While the strategy is flat, that slice sits in cash.
+- **Cash:** idle cash earns the 3-month T-bill yield (Yahoo's `^IRX`, ingested on the first run
+  that needs it and refreshed like any series), in the run and in both benchmarks. Sharpe, Sortino,
+  `beta`, `alpha_pct`, `alpha_t` and the deflated Sharpe are on the returns over that yield, so
+  money that never left cash has no Sharpe rather than a bond's. `annual_return_pct` is the
+  return per year with the interest, `risk_free_pct` the yield per year, `invested_pct` the
+  average share of the money in the market, and `interest_pct` what the interest added to the
+  total return. Synthetic prices (`offline`, and screens) have no yield. Results from before
+  2026-12-24 counted cash as earning nothing and have no `risk_free_pct`: run them again to
+  compare.
 - **Orders:** orders go in only when an asset's signal changes. With `rebalance`
   (`weekly`, `monthly`, `quarterly` or `yearly`), held positions are also reset to their
   targets on the first bar of each period. Sells execute before buys within a bar.
@@ -267,7 +278,7 @@ A run with several tickers is **one portfolio with shared cash**:
   `_vol_target` against the second. Volatility targeting alone can beat plain buy & hold,
   so only the second says whether the entries and exits add anything.
 - **Per-asset breakdown:** results list each asset's PnL, its contribution to the total return
-  (these add up), trades, time in market, and its own buy & hold return.
+  (these and `interest_pct` add up to it), trades, time in market, and its own buy & hold return.
 - `buy_and_hold` + weights + `rebalance` gives a static allocation, e.g. a monthly-rebalanced 60/40.
 
 Tickers are upper-cased and sorted for run identity, so ticker order doesn't create new runs.

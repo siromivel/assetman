@@ -163,7 +163,8 @@ def _store(tmp_path, source, symbol, df):
     con.execute(f"COPY df TO '{d / '2020.parquet'}' (FORMAT parquet)")
 
 
-def test_calendars_delisting_and_membership(tmp_path):
+def test_calendars_delisting_and_membership(tmp_path, bills):
+    bills(tmp_path, "2019-12-02", "2021-12-31")
     stock = synthetic_ohlcv("STK", "1d", 300)  # business days
     coin = (
         synthetic_ohlcv("CN", "1h", 300 * 24)
@@ -208,7 +209,8 @@ def test_calendars_delisting_and_membership(tmp_path):
     assert res["bias"]["survivorship"]["point_in_time_universe"]
 
 
-def test_missing_data_is_an_error_unless_excluded(tmp_path):
+def test_missing_data_is_an_error_unless_excluded(tmp_path, bills):
+    bills(tmp_path, "2019-12-02", "2021-12-31")
     _store(tmp_path, "yahoo", "HAVE", synthetic_ohlcv("HAVE", "1d", 200))
     spec = {"strategy": "buy_and_hold", "symbols": ["HAVE", "NODATA"], "data_dir": str(tmp_path)}
     with pytest.raises(FileNotFoundError, match="NODATA"):

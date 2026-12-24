@@ -167,10 +167,15 @@ def simulate(
     fees: float = 0.001,
     slippage: float = 0.0005,
     freq: str | pd.Timedelta | None = None,
+    cash_growth: np.ndarray | None = None,
 ) -> vbt.Portfolio:
     """`close`: raw closes (NaN where an asset didn't trade); `target`: portfolio
     weights decided at each bar's close; `available`: bars with real data
-    (defaults to close.notna())."""
+    (defaults to close.notna()). With `cash_growth` (what 1 left in cash has become by each
+    bar), idle cash earns it: everything is priced in units of that account, where cash earns
+    0, which is how vectorbt keeps it. Orders are shares of the portfolio's value and costs are
+    shares of the order, so nothing else changes. The portfolio's value times `cash_growth` is
+    money again, and its returns are the returns over cash."""
     if execution not in EXECUTION:
         raise ValueError(f"unknown execution {execution!r}; available: {list(EXECUTION)}")
 
@@ -207,11 +212,14 @@ def simulate(
     # Valuation uses the last known price. Before an asset's first bar it isn't held,
     # so any finite placeholder works (bfill keeps vectorbt's arithmetic NaN-free).
     val_close = close.ffill().bfill()
+    price = price.fillna(val_close)
+    if cash_growth is not None:
+        val_close, price = val_close.div(cash_growth, axis=0), price.div(cash_growth, axis=0)
     return vbt.Portfolio.from_orders(
         val_close,
         size,
         size_type="targetpercent",
-        price=price.fillna(val_close),
+        price=price,
         group_by=True,
         cash_sharing=True,
         call_seq="auto",

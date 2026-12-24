@@ -9,7 +9,8 @@
     N unskilled trials, using the variance of Sharpe ratios across the trials
     actually run (Bailey & López de Prado, 2014).
 
-  Sharpe ratios here are per bar (not annualized), as the formulas require. A run's
+  Sharpe ratios here are per bar (not annualized), as the formulas require, and over what
+  cash earned (the T-bill yield, see the engine's cash.py). A run's
   trials are the registry's finished runs of the same strategy on the same tickers,
   interval, source and dates: every parameter set or weighting you tried over that
   range, each counted once however often it was rerun. A report's :scope says what
@@ -19,7 +20,7 @@
   :all_strategies repeats the report with every strategy's variants on the same data
   as trials. Choosing the best of several strategies is a selection among all their
   variants, so when more than one strategy was tried, that's the deflation to trust.
-  DSR tests the Sharpe against zero, not against holding the asset: for that, see a
+  DSR tests the Sharpe against zero (cash), not against holding the asset: for that, see a
   run's alpha_t (its excess return over its benchmark exposure)."
   (:require [assetman.platform.catalog :as catalog]))
 

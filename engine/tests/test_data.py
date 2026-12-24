@@ -81,7 +81,8 @@ def test_missing_series_has_ingest_hint(tmp_path):
         load_bars("NOPE", root=tmp_path)
 
 
-def test_run_backtest_from_store(tmp_path):
+def test_run_backtest_from_store(tmp_path, bills):
+    bills(tmp_path, "2023-05-01", "2024-12-31")
     write_series(tmp_path, "BTCUSDT", make_bars(), source="binance")
     res = run_backtest(
         {

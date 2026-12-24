@@ -172,6 +172,22 @@
 (defn- returns [curve init]
   (mapv (fn [a b] (- (/ b a) 1.0)) (cons init curve) curve))
 
+(defn- over-cash
+  "A fold's result with its curves in units of its :cash curve (T-bills, what idle cash earned):
+  their returns are the returns over cash. Per fold, so money that stayed in cash comes out as
+  exactly flat."
+  [result init]
+  (let [cash (get-in result [:equity :cash])
+        in-cash (fn [curve] (mapv (fn [v g] (when v (* init (/ (double v) (double g))))) curve cash))]
+    (update result :equity #(reduce (fn [e k] (cond-> e (seq (k e)) (update k in-cash)))
+                                    % [:values :benchmark :benchmark_vol_target]))))
+
+(defn- per-year-pct
+  "The yearly rate, in percent, at which 1 becomes `growth` in `n` bars."
+  [growth n ppy]
+  (when (and growth ppy (pos? growth) (pos? n))
+    (* 100 (- (Math/pow growth (/ ppy n)) 1))))
+
 (defn- vs-vol-target
   "The stitched run against its folds' volatility-targeted buy & hold: vs-benchmark's
   numbers, and that benchmark's own Sharpe. nil when a fold's result has no such curve
@@ -187,28 +203,39 @@
 (defn stitch
   "Chain fold test results into one curve: each fold starts from the previous
   fold's ending value. `results`: [{:equity {:index :values :benchmark
-  :benchmark_vol_target} :metrics :trades}], in order. Returns {:equity :metrics}
-  (metrics comparable to a single run's)."
+  :benchmark_vol_target :cash} :metrics :trades}], in order. Returns {:equity :metrics}
+  (metrics comparable to a single run's: Sharpe, Sortino, beta and alpha are on the returns
+  over cash). Folds from an engine without a :cash curve count cash as earning nothing."
   [results init-cash]
   (let [init (double init-cash)
         index (into [] (mapcat #(get-in % [:equity :index])) results)
         n-bars (map #(count (get-in % [:equity :values])) results)
-        curve (fn [k] (chain (map #(get-in % [:equity k]) results) n-bars init))
-        values (curve :values)
-        benchmark (curve :benchmark)
-        vol-target (curve :benchmark_vol_target)
-        rets (returns values init)
-        bench-rets (returns benchmark init)
+        curve (fn [rs k] (chain (map #(get-in % [:equity k]) rs) n-bars init))
+        values (curve results :values)
+        benchmark (curve results :benchmark)
+        cash? (and (seq results) (every? #(seq (get-in % [:equity :cash])) results))
+        cash (when cash? (curve results :cash))
+        excess (if cash? (mapv #(over-cash % init) results) results)
+        rets (returns (curve excess :values) init)
+        bench-rets (returns (curve excess :benchmark) init)
+        growth #(when (seq %) (/ (peek %) init))
+        invested (when (and (seq results) (every? #(get-in % [:metrics :invested_pct]) results))
+                   (/ (reduce + (map #(* %1 (get-in %2 [:metrics :invested_pct])) n-bars results))
+                      (reduce + n-bars)))
         {:keys [mean sd skew kurtosis]} (moments rets)
         ppys (keep #(get-in % [:metrics :periods_per_year]) results)
         ppy (when (seq ppys) (/ (reduce + ppys) (count ppys)))
         sr (when (and sd (pos? sd)) (/ mean sd))]
     {:equity (cond-> {:index index :values values :benchmark benchmark}
                (every? #(seq (get-in % [:equity :benchmark_vol_target])) results)
-               (assoc :benchmark_vol_target vol-target))
+               (assoc :benchmark_vol_target (curve results :benchmark_vol_target))
+               cash? (assoc :cash cash))
      :metrics (merge
                {:total_return_pct (when (seq values) (* 100 (- (/ (peek values) init) 1)))
                 :benchmark_return_pct (when (seq benchmark) (* 100 (- (/ (peek benchmark) init) 1)))
+                :annual_return_pct (per-year-pct (growth values) (count values) ppy)
+                :risk_free_pct (per-year-pct (growth cash) (count values) ppy)
+                :invested_pct invested
                 :max_drawdown_pct (when (seq values) (max-drawdown-pct values))
                 :sharpe (when (and sr ppy) (* sr (Math/sqrt ppy)))
                 ;; from the stitched returns, so folds that never traded count as flat days
@@ -221,7 +248,7 @@
                 :sr_period sr :skew skew :kurtosis kurtosis :n_obs (count values)}
                ;; on the stitched benchmark's per-bar returns: bars spent in cash count as flat
                (vs-benchmark rets bench-rets ppy)
-               (vs-vol-target results rets vol-target init ppy))}))
+               (vs-vol-target results rets (curve excess :benchmark_vol_target) init ppy))}))
 
 ;; ── orchestration ───────────────────────────────────────────────────────────
 
@@ -312,11 +339,12 @@
 ;; ── fold summary ────────────────────────────────────────────────────────────
 
 (defn- fold-outcome
-  "What a fold's test window came to: :positive / :negative / :flat by its return,
-  :no_trade, :no_pick (no train cell had the selection metric, so nothing was
+  "What a fold's test window came to: :positive / :negative / :flat by its return over cash
+  (interest alone isn't a win; the plain return from an engine without :risk_free_pct), :no_trade, :no_pick (no train cell had the selection metric, so nothing was
   tested) or :unfinished."
   [{:keys [pick test_status test_metrics] :as fold}]
-  (let [ret (:total_return_pct test_metrics)]
+  (let [{:keys [total_return_pct annual_return_pct risk_free_pct]} test_metrics
+        ret (if (and annual_return_pct risk_free_pct) (- annual_return_pct risk_free_pct) total_return_pct)]
     (cond
       (and (contains? fold :pick) (nil? pick)) :no_pick
       (not= "done" test_status) :unfinished
