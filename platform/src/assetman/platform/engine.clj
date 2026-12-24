@@ -12,7 +12,7 @@
   (run-backtest [engine spec]
     "Run one backtest. `spec` keys: :strategy :symbols :source :interval :start :end
     :params :offline :data_dir. Returns {:spec :metrics :stats [{:name :value}]
-    :equity {:index :values :benchmark :benchmark_vol_target} :trades [...]}.")
+    :equity {:index :values :benchmark :benchmark_vol_target :cash} :trades [...]}.")
   (strategies [engine]
     "[{:name :kind :doc :params [{:name :type :default :doc? :min? :max? :choices?}]}]")
   (plan [engine spec]

@@ -418,16 +418,22 @@
 (defn walk-forward-family
   "Finished walk-forwards of the same strategy (any strategy when :strategy is nil) on
   the same tickers, interval, source and kind of data (stored or synthetic), over any
-  dates."
+  dates. Repeats of one (after a data refresh or an engine change) count once: the newest
+  stands for it."
   [ds {:keys [strategy symbols interval source spec]}]
-  (mapv decode-wf (jdbc/execute! ds (-> [(str "SELECT id, metrics FROM walk_forwards
-                                               WHERE " (when strategy "strategy=? AND ")
-                                              "symbols=? AND interval=? AND source=?
-                                                 AND status='done' AND " offline-matches)]
-                                        (into (when strategy [strategy]))
-                                        (into [(json/write-value-as-string symbols) interval source
-                                               (if (:offline spec) 1 0)]))
-                                 opts)))
+  (->> (jdbc/execute! ds (-> [(str "SELECT id, metrics, spec, config FROM walk_forwards
+                                    WHERE " (when strategy "strategy=? AND ")
+                                   "symbols=? AND interval=? AND source=?
+                                      AND status='done' AND " offline-matches
+                                   " ORDER BY created_at, id")]
+                             (into (when strategy [strategy]))
+                             (into [(json/write-value-as-string symbols) interval source
+                                    (if (:offline spec) 1 0)]))
+                      opts)
+       (map decode-wf)
+       (into {} (map (juxt (juxt :spec :config) identity)))
+       vals
+       vec))
 
 (defn put-walk-forward!
   "Insert a walk-forward (status running), or count another request for it."

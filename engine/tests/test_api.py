@@ -29,6 +29,7 @@ def test_run_backtest_offline_is_json_safe():
     assert res["stats"][0]["name"] == "Start"  # ordered as vectorbt reports them
     assert len(res["equity"]["index"]) == len(res["equity"]["values"]) > 0
     assert len(res["equity"]["benchmark"]) == len(res["equity"]["values"])
+    assert len(res["equity"]["cash"]) == len(res["equity"]["values"])
     assert res["equity"]["benchmark"][0] == res["equity"]["values"][0]
     assert res["metrics"]["trades"] == len(res["trades"])
     assert {"symbol", "entry_ts", "exit_ts", "pnl", "return"} <= set(res["trades"][0])

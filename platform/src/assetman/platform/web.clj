@@ -541,7 +541,7 @@
    (when sub [:div.tile-sub sub])])
 
 (defn- metric-tiles [{:keys [total_return_pct benchmark_return_pct sharpe sortino max_drawdown_pct
-                             win_rate_pct trades]}]
+                             win_rate_pct trades risk_free_pct]}]
   [:div.tiles
    (tile "Total return" (fmt-pct total_return_pct) (signed-class total_return_pct)
          (when (number? benchmark_return_pct) (str "buy & hold " (fmt-pct benchmark_return_pct))))
@@ -552,7 +552,9 @@
            "–")
          (when (and (number? total_return_pct) (number? benchmark_return_pct))
            (signed-class (- total_return_pct benchmark_return_pct))))
-   (tile "Sharpe" (fmt-num sharpe) nil (str "Sortino " (fmt-num sortino)))
+   (tile "Sharpe" (fmt-num sharpe) nil
+         (str "Sortino " (fmt-num sortino)
+              (when (number? risk_free_pct) (str " · over T-bills at " (fmt-pct risk_free_pct) " a year"))))
    (tile "Max drawdown" (fmt-pct max_drawdown_pct))
    (tile "Win rate" (fmt-pct win_rate_pct))
    (tile "Trades" (fmt-num trades))])
