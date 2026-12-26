@@ -7,13 +7,15 @@
     (Bailey & López de Prado, 2012).
   - Deflated Sharpe Ratio (DSR): PSR against the Sharpe you'd expect from the best of
     N unskilled trials, using the variance of Sharpe ratios across the trials
-    actually run (Bailey & López de Prado, 2014).
+    actually run (Bailey & López de Prado, 2014). The formula takes the N trials for
+    independent. A run's trials are mostly near-copies of each other, so N is the number
+    of groups of trials that move together (:trial_groups, see groups.clj).
 
   Sharpe ratios here are per bar (not annualized), as the formulas require, and over what
   cash earned (the T-bill yield, see the engine's cash.py). A run's
   trials are the registry's finished runs of the same strategy on the same tickers,
   interval, source and dates: every parameter set or weighting you tried over that
-  range, each counted once however often it was rerun. A report's :scope says what
+  range, each counted once however often it was rerun (:trials). A report's :scope says what
   was counted; for runs :trials_any_range counts the variants over all dates (not
   used in the deflation), so trying many ranges stays visible.
 
@@ -22,7 +24,8 @@
   variants, so when more than one strategy was tried, that's the deflation to trust.
   DSR tests the Sharpe against zero (cash), not against holding the asset: for that, see a
   run's alpha_t (its excess return over its benchmark exposure)."
-  (:require [assetman.platform.catalog :as catalog]))
+  (:require [assetman.platform.catalog :as catalog]
+            [assetman.platform.groups :as groups]))
 
 (def ^:private euler-gamma 0.5772156649015329)
 
@@ -87,32 +90,38 @@
 
 (defn report
   "Selection-bias report for a run given its metrics and the per-bar Sharpe ratios of
-  every trial in its family (including itself)."
-  [{:keys [sr_period n_obs skew kurtosis]} trial-srs]
-  (when sr_period
-    (let [srs (vec (keep identity trial-srs))
-          n (max 1 (count srs))
-          v (variance srs)
-          sr0 (expected-max-sharpe n v)
-          obs {:sr sr_period :n n_obs :skew skew :kurtosis kurtosis}]
-      {:trials n
-       :trial_sharpe_variance v
-       :expected_max_sharpe sr0
-       :psr (psr obs 0.0)
-       :dsr (psr obs sr0)})))
+  every trial in its family (including itself). `n-groups`: how many groups of similar
+  trials those are, to deflate by; every trial counts without it."
+  ([metrics trial-srs] (report metrics trial-srs nil))
+  ([{:keys [sr_period n_obs skew kurtosis]} trial-srs n-groups]
+   (when sr_period
+     (let [srs (vec (keep identity trial-srs))
+           n (max 1 (count srs))
+           v (variance srs)
+           sr0 (expected-max-sharpe (or n-groups n) v)
+           obs {:sr sr_period :n n_obs :skew skew :kurtosis kurtosis}]
+       (cond-> {:trials n
+                :trial_sharpe_variance v
+                :expected_max_sharpe sr0
+                :psr (psr obs 0.0)
+                :dsr (psr obs sr0)}
+         n-groups (assoc :trial_groups n-groups))))))
 
 (defn for-run
   "Selection report for a finished research run's registry row, over the variants
   tried on the same dates. Nil if its metrics predate the return moments, and for
   holdout evaluations and walk-forward test runs: their params were chosen without
   seeing their data, so there is nothing to deflate."
-  [catalog-ds {:keys [spec metrics]}]
+  [{catalog-ds :catalog :keys [data-dir]} {:keys [id spec metrics]}]
   (when (and (:sr_period metrics) (not (:holdout spec)) (not (:walk_forward spec)))
     (let [sr #(get-in % [:metrics :sr_period])
           ;; the run stands for its own spec, even when a newer rerun exists
           others #(remove (fn [r] (= spec (:spec r))) %)
           scope {:counted "backtests" :dates "same" :start (:start spec) :end (:end spec)}
-          trials #(report metrics (cons (:sr_period metrics) (map sr (others %))))]
+          trials (fn [family]
+                   (let [rows (filter sr (others family))]
+                     (report metrics (cons (:sr_period metrics) (map sr rows))
+                             (groups/of-runs data-dir (cons id (map :id rows))))))]
       (assoc (trials (catalog/backtest-family catalog-ds spec))
              :trials_any_range (count (keep sr (catalog/backtest-family-any-range catalog-ds spec)))
              :scope scope
@@ -122,7 +131,7 @@
 (defn for-walk-forward
   "Selection report for a finished walk-forward's stitched `metrics`: its trials are
   walk-forwards (not backtests), of the same strategy on the same tickers, interval
-  and source over any dates."
+  and source over any dates. Each counts: over different dates they can't be grouped."
   [catalog-ds wf metrics]
   (let [trials #(report metrics (map (fn [w] (get-in w [:metrics :sr_period])) (catalog/walk-forward-family catalog-ds %)))]
     (some-> (trials wf)
