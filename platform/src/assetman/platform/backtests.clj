@@ -16,20 +16,17 @@
             [assetman.platform.engine :as engine]
             [assetman.platform.ingest :as ingest]
             [assetman.platform.jobs :as jobs]
+            [assetman.platform.results :as results]
             [assetman.platform.selection :as selection]
             [assetman.platform.store :as store]
             [assetman.platform.universes :as universes]
-            [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
             [clojure.walk :as walk]
             [jsonista.core :as json])
-  (:import (java.io File)
-           (java.nio.file Files StandardCopyOption)
-           (java.security MessageDigest)
+  (:import (java.security MessageDigest)
            (java.time.format DateTimeFormatter)
-           (java.util.concurrent ConcurrentHashMap ExecutorService)
-           (java.util.zip GZIPInputStream GZIPOutputStream)))
+           (java.util.concurrent ConcurrentHashMap ExecutorService)))
 
 (defn- bad-request [msg data] (ex-info msg (assoc data :type :bad-request)))
 
@@ -312,27 +309,6 @@
      :requested-params requested
      :canonicalized (set (keys canon))})))
 
-;; ── result blobs ────────────────────────────────────────────────────────────
-
-(defn- result-file ^File [data-dir id]
-  (io/file data-dir "backtests" (subs id 0 2) (str id ".json.gz")))
-
-(defn- write-result! [data-dir id result]
-  (let [f (result-file data-dir id)
-        tmp (io/file (.getParentFile f) (str "." (.getName f) ".tmp"))]
-    (.mkdirs (.getParentFile f))
-    (with-open [out (GZIPOutputStream. (io/output-stream tmp))]
-      (json/write-value out result))
-    (Files/move (.toPath tmp) (.toPath f) (into-array [StandardCopyOption/ATOMIC_MOVE
-                                                       StandardCopyOption/REPLACE_EXISTING]))
-    (.length f)))
-
-(defn read-result [data-dir id]
-  (let [f (result-file data-dir id)]
-    (when (.exists f)
-      (with-open [in (GZIPInputStream. (io/input-stream f))]
-        (json/read-value in json/keyword-keys-object-mapper)))))
-
 ;; ── execution ───────────────────────────────────────────────────────────────
 
 (defn executor ^ExecutorService [] (jobs/executor "backtest-worker"))
@@ -348,7 +324,7 @@
         ms #(quot (- (System/nanoTime) t0) 1000000)]
     (try
       (let [result (engine/run-backtest engine (assoc spec :data_dir data-dir))
-            bytes (write-result! data-dir id result)]
+            bytes (results/write-result! data-dir id result)]
         (catalog/backtest-finished! catalog id {:status "done" :metrics (:metrics result)
                                                 :result-bytes bytes :duration-ms (ms)}))
       (catch Throwable e
@@ -427,10 +403,10 @@
   ([{:keys [catalog data-dir] :as sys} id {:keys [result? max-points]}]
    (when-let [row (catalog/backtest catalog id)]
      (cond-> row
-       (= "done" (:status row)) (assoc :selection (selection/for-run catalog row)
+       (= "done" (:status row)) (assoc :selection (selection/for-run sys row)
                                        :holdout (holdout-report sys row))
        (and result? (= "done" (:status row)))
-       (assoc :result (cond-> (read-result data-dir id)
+       (assoc :result (cond-> (results/read-result data-dir id)
                         max-points (update :equity downsample-equity max-points)))))))
 
 (defn launch!

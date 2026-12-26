@@ -168,9 +168,9 @@ Run `platform <command> --help` for options.")
     (when (seq (:excluded_missing_data survivorship))
       (println (str "excluded, no data: " (str/join ", " (:excluded_missing_data survivorship)))))
     (some->> (:note survivorship) (println "survivorship:"))
-    (when-let [{:keys [trials trials_any_range psr dsr]} selection]
-      (println (format "selection: %d variant(s) tried on these dates (%d on any); P(Sharpe>0)=%.2f, deflated=%.2f"
-                       trials trials_any_range (double (or psr 0)) (double (or dsr 0)))))))
+    (when-let [{:keys [trials trial_groups trials_any_range psr dsr]} selection]
+      (println (format "selection: %d variant(s) in %d group(s) tried on these dates (%d on any); P(Sharpe>0)=%.2f, deflated=%.2f"
+                       trials trial_groups trials_any_range (double (or psr 0)) (double (or dsr 0)))))))
 
 (defn- parse-series [s]
   (let [[source interval symbol] (some-> s (str/split #"/" 3))]
@@ -250,15 +250,16 @@ Run `platform <command> --help` for options.")
 
 (defn- fmt [x] (cond (nil? x) "–" (integer? x) (str x) (number? x) (format "%.2f" (double x)) :else (str x)))
 
-(defn- print-selection [{:keys [trials trials_any_range psr dsr expected_max_sharpe trials-label]} ppy]
+(defn- print-selection [{:keys [trials trial_groups trials_any_range psr dsr expected_max_sharpe trials-label]} ppy]
   (when trials
-    (println (format "selection: %d %s(s) tried on %s; P(Sharpe>0)=%.2f, deflated=%.2f%s"
+    (println (format "selection: %d %s(s)%s tried on %s; P(Sharpe>0)=%.2f, deflated=%.2f%s"
                      trials (or trials-label "variant")
+                     (if trial_groups (format " in %d group(s)" trial_groups) "")
                      (if trials_any_range (str "these dates (" trials_any_range " on any)") "this data")
                      (double (or psr 0)) (double (or dsr 0))
                      (if (and expected_max_sharpe ppy)
-                       (format " (best of %d lucky variants would show Sharpe ~%.2f)"
-                               trials (* expected_max_sharpe (Math/sqrt ppy)))
+                       (format " (best of %d lucky ones would show Sharpe ~%.2f)"
+                               (or trial_groups trials) (* expected_max_sharpe (Math/sqrt ppy)))
                        "")))))
 
 (defn- print-sweep [{:keys [id grid cells counts status best spec]}]

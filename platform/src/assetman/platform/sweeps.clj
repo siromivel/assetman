@@ -4,7 +4,7 @@
   Every grid cell is an ordinary backtest in the registry (deduplicated, cached,
   lockbox-clipped), so a sweep is cheap to repeat and every cell counts as a trial
   in the selection-bias statistics: the best cell's deflated Sharpe accounts for
-  all the variants the sweep tried. A sweep's id is the hash of its cells' run
+  all the variants the sweep tried (near-copies of each other as one, see groups.clj). A sweep's id is the hash of its cells' run
   ids, so the same grid on new data or engine code is a new sweep.
 
   Grid: [{:param \"fast\" :values [5 10 20]} ...] (or a map param -> values); the
@@ -122,7 +122,7 @@
                    (let [row (rows (:run best))
                          warning (one-position-warning best)]
                      (cond-> (assoc best
-                                    :selection (selection/for-run catalog row)
+                                    :selection (selection/for-run sys row)
                                     :holdout (backtests/holdout-report sys row))
                        warning (assoc :warning warning)))))))
 

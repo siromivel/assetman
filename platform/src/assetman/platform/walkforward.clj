@@ -19,6 +19,7 @@
   (:require [assetman.platform.backtests :as backtests]
             [assetman.platform.catalog :as catalog]
             [assetman.platform.jobs :as jobs]
+            [assetman.platform.results :as results]
             [assetman.platform.selection :as selection]
             [assetman.platform.sweeps :as sweeps]
             [clojure.string :as str]
@@ -301,7 +302,7 @@
                       [] (:folds wf))
         tests (keep #(some->> (:test_run %) (await-run sys)) folds)]
     (if (and (seq tests) (every? #(= "done" (:status %)) tests))
-      (let [results (mapv #(backtests/read-result (:data-dir sys) (:id %)) tests)]
+      (let [results (mapv #(results/read-result (:data-dir sys) (:id %)) tests)]
         (catalog/update-walk-forward! catalog id {:status "done" :error nil
                                                   :metrics (:metrics (stitch results (init-cash wf)))}))
       (catalog/update-walk-forward! catalog id
@@ -393,7 +394,7 @@
                     (:status wf))
            tests (filter #(= "done" (:test_status %)) folds)
            stitched (when (= "done" status)
-                      (stitch (mapv #(backtests/read-result data-dir (:test_run %)) tests) (init-cash wf)))
+                      (stitch (mapv #(results/read-result data-dir (:test_run %)) tests) (init-cash wf)))
            is-sharpes (keep #(get-in % [:pick :metrics :sharpe]) (filter :test folds))
            oos (:metrics stitched)]
        (cond-> (assoc (dissoc wf :worker) :folds folds :fold_counts (fold-counts folds) :status status)

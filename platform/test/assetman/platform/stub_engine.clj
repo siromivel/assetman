@@ -37,7 +37,7 @@
 
 (defn stub
   "state atom keys: :calls (vector of specs), :version, :fail? , :latch (promise to block on),
-  :trades (every run's trade count, default 3)"
+  :trades (every run's trade count, default 3), :equity (fn of the spec, a run's equity curve)"
   [state]
   (reify engine/Engine
     (run-backtest [_ spec]
@@ -55,7 +55,7 @@
                              :excluded_missing_data []
                              :note (when-not (:membership spec) "hand-picked")}}
        :stats [{:name "Start" :value "2024-01-01"} {:name "Total Return [%]" :value 12.5}]
-       :equity {:index ["2024-01-01T00:00:00"] :values [10000.0]}
+       :equity (if-let [f (:equity @state)] (f spec) {:index ["2024-01-01T00:00:00"] :values [10000.0]})
        :trades []})
     (strategies [_] strategies)
     (screen [_ spec]

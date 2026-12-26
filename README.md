@@ -114,7 +114,7 @@ The framework enforces these protections itself, so individual strategies can't 
 | Lookahead | Every run re-evaluates the strategy on data cut off at 4 points and refuses the result if any earlier decision changes, so `shift(-1)`, centred windows and full-sample normalization are caught. Fills happen at the next bar's open. Higher intervals are visible only after their bars close. Bars still forming (today, this week) are excluded. |
 | Warmup | `warmup()` bars before the start are loaded, plus a **settle period** (about a year of bars, at most 5,000) so stateful strategies (held from an entry until an exit, like crossovers or RSI bands) start in the position they'd really be in rather than flat. Each run checks whether its decisions depend on history before the declared warmup and whether half the settle period already gives the same answer; if not, it's flagged. The run's id fingerprints exactly the bars read. Insufficient history is flagged. |
 | Survivorship | Each asset trades only on its own bars; there is no inner join that silently drops dates. An asset whose data ends early is sold at its last close. **Point-in-time universes** (`universe` instead of `symbols`) only hold a ticker while it was a member. Tickers with no data fail the run unless `missing_data=exclude`, and exclusions are reported. Hand-picked ticker lists carry a survivorship note. |
-| Selection (data snooping) | Each result reports the variants of the same strategy tried on the same tickers, data and exact dates (from the registry; reruns of one spec count once, synthetic runs never mix with real ones), plus the **probabilistic** and **deflated Sharpe ratio** (Bailey & López de Prado), which account for return skew, fat tails, sample length and the number of variants tried. Every cell of a [sweep](#sweeps-and-the-lockbox) counts. `selection.scope` says what was counted. Shifted date ranges don't count as each other's trials, so `trials_any_range` reports the variants over all dates (it isn't used in the deflation). |
+| Selection (data snooping) | Each result reports the variants of the same strategy tried on the same tickers, data and exact dates (from the registry; reruns of one spec count once, synthetic runs never mix with real ones), plus the **probabilistic** and **deflated Sharpe ratio** (Bailey & López de Prado), which account for return skew, fat tails, sample length and the number of variants tried. Every cell of a [sweep](#sweeps-and-the-lockbox) counts (`trials`), but near-copies count once: the deflation uses `trial_groups`, the groups of variants whose returns over cash correlate at 0.6 or more on average (`groups.clj`; the cutoff was picked on simulated prices without an edge). `selection.scope` says what was counted. Shifted date ranges don't count as each other's trials, so `trials_any_range` reports the variants over all dates (it isn't used in the deflation). |
 | Overfitting to the sample | A **lockbox** reserves the most recent data as a holdout that research runs can't read. A chosen configuration is evaluated on it once; every evaluation is recorded and numbered, because only the first is a clean out-of-sample test. |
 
 Results carry these as `bias` (engine), `selection` and `holdout` (platform). The web UI shows them in
@@ -124,7 +124,7 @@ a "Bias checks" panel.
 
 A sweep runs one request over a grid of param values. Each cell is an ordinary backtest
 (deduplicated, cached), so repeating a sweep is free and every cell is a trial in the
-deflated Sharpe. Cells the strategy rejects (e.g. `fast >= slow`) are skipped with the reason.
+deflated Sharpe (cells with similar returns as one). Cells the strategy rejects (e.g. `fast >= slow`) are skipped with the reason.
 
 ```sh
 mise run platform -- lockbox set 2024-01-01 --note "last ~2 years"   # reserve the holdout first
@@ -497,6 +497,7 @@ platform/               Clojure project (deps.edn)
   src/assetman/platform/engine.clj   Engine protocol + libpython-clj bridge
   src/assetman/platform/backtests.clj  run registry (dedup, worker, result blobs)
   src/assetman/platform/selection.clj  probabilistic / deflated Sharpe over tried variants
+  src/assetman/platform/groups.clj   groups of similar variants, which the deflated Sharpe counts
   src/assetman/platform/universes.clj  point-in-time universes
   src/assetman/platform/api.clj      HTTP server: JSON API (reitit + malli + OpenAPI), mounts UI + MCP
   src/assetman/platform/web.clj      web UI (server-rendered hiccup)
