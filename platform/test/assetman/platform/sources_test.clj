@@ -49,6 +49,41 @@
            (map :ts bars)))
     (is (= [10.0 30.0] (map :close bars)) "the latest data for the week wins")))
 
+(deftest yahoo-weekly-requests-cover-whole-weeks
+  (let [t #(Instant/parse (str % "T00:00:00Z"))
+        now (Instant/parse "2026-12-24T15:00:00Z")          ; a Thursday
+        weeks (fn [start end] (map str ((juxt :start :end) (yahoo/whole-weeks {:start start :end end} now))))]
+    (testing "Yahoo's weeks start on the request's weekday, so ask from a Monday"
+      (is (= ["1999-12-27T00:00:00Z" "2024-01-01T00:00:00Z"] (weeks (t "2000-01-01") (t "2024-01-01")))
+          "from a Saturday; an end on a Monday stays")
+      (is (= ["2024-01-01T00:00:00Z" "2024-01-08T00:00:00Z"] (weeks (t "2024-01-01") (t "2024-01-03")))
+          "a past end mid-week gets the whole week, not a part of it"))
+    (testing "never past now"
+      (is (= ["2026-12-07T00:00:00Z" "2026-12-24T15:00:00Z"] (weeks (t "2026-12-09") now)))
+      (is (= ["2026-12-07T00:00:00Z" "2026-12-24T15:00:00Z"] (weeks (t "2026-12-07") (t "2027-02-02")))))
+    (testing "only weekly requests are widened"
+      (let [asked (atom [])]
+        (with-redefs [http/get-json (fn [_ params] (swap! asked conj (get params "period1")) {})]
+          (doseq [i ["1wk" "1d"]]
+            (source/fetch (yahoo/->Yahoo) {:symbol "SPY" :interval i :start (t "2000-01-01") :end (t "2024-01-01")})))
+        (is (= [(.getEpochSecond ^Instant (t "1999-12-27")) (.getEpochSecond ^Instant (t "2000-01-01"))] @asked))))))
+
+(deftest yahoo-weekly-bars-of-other-weeks-are-refused
+  ;; Saturdays 2020-03-07 and 03-14 (00:00 New York): Saturday-to-Friday weeks. Moved to their
+  ;; Monday they'd be dated 03-02 and 03-09, a week before their prices.
+  (let [payload (fn [ts] {"chart" {"result" [{"meta" {"exchangeTimezoneName" "America/New_York"}
+                                              "timestamp" ts
+                                              "indicators" {"quote" [(zipmap ["open" "high" "low" "close" "volume"]
+                                                                             (repeat (vec (repeat (count ts) 1.0))))]}}]}})
+        records #(source/records (yahoo/->Yahoo) {:symbol "XLK" :interval %1} (payload %2))
+        sat [1583557200 1584158400 1584763200]
+        e (try (records "1wk" sat) nil (catch clojure.lang.ExceptionInfo e e))]
+    (is (= :parse (:stage (ex-data e))))
+    (is (re-find #"dated Mondays; 2 of 3 aren't, e.g. 2020-03-07 \(SATURDAY\)" (str (ex-message e))))
+    (is (= 3 (count (records "1d" sat))) "daily records aren't checked")
+    (is (= 2 (count (records "1wk" [1583730000 1584331200])))
+        "Mondays 03-09 and 03-16, just after the clocks changed")))
+
 (deftest yahoo-api-error-is-not-retryable
   (let [e (try (source/records (yahoo/->Yahoo) {}
                                {"chart" {"result" nil "error" {"code" "Not Found" "description" "No data found"}}})

@@ -142,6 +142,31 @@
         (when (pos? (:n row))
           {:rows (:n row) :first_ts (:first_ts row) :last_ts (:last_ts row) :hash (:h row)})))))
 
+(defn week-agreement
+  "Do a series' weekly bars hold the weeks they're dated? Each should close where the
+  last daily bar of its Monday-to-Sunday week does. {:weeks n :matching m} over the
+  weekly bars in [first-ts, last-ts] (nil: open) whose week the daily series covers;
+  nil when either series isn't stored."
+  [data-dir weekly daily first-ts last-ts]
+  (let [paths (fn [series] (when-let [fs (parquet-files data-dir series)]
+                             (str "read_parquet([" (str/join "," (map #(sql-str (.getPath ^File %)) fs)) "])")))
+        w (paths weekly)
+        d (paths daily)]
+    (when (and w d)
+      (with-open [con (jdbc/get-connection "jdbc:duckdb:")]
+        (let [row (jdbc/execute-one!
+                   con [(str "WITH d AS (SELECT date_trunc('week', ts)::TIMESTAMP AS wk, arg_max(close, ts) AS c "
+                             "FROM " d " GROUP BY 1), "
+                             ;; the daily series' last week may still be missing days
+                             "span AS (SELECT min(wk) AS lo, max(wk) AS hi FROM d) "
+                             "SELECT count(*) AS n, count(*) FILTER (abs(w.close / d.c - 1) <= 0.001) AS m "
+                             "FROM " w " w CROSS JOIN span LEFT JOIN d ON d.wk = w.ts "
+                             "WHERE w.ts > lo AND w.ts < hi"
+                             (when first-ts (str " AND w.ts >= " (sql-str first-ts) "::TIMESTAMP"))
+                             (when last-ts (str " AND w.ts <= " (sql-str last-ts) "::TIMESTAMP")))]
+                   {:builder-fn rs/as-unqualified-maps})]
+          {:weeks (:n row) :matching (:m row)})))))
+
 (defn read-bars
   "Read a stored series back as canonical bars (mainly for tests and the REPL)."
   [data-dir series]
