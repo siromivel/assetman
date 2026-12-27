@@ -28,6 +28,13 @@
   (when-let [{:keys [result] :as row} (catalog/screen catalog id)]
     (merge (dissoc row :result :worker) result)))
 
+(defn await-screen
+  "Wait for the screen, at most `wait-ms` (see backtests/await-runs)."
+  [{:keys [catalog data-dir]} id wait-ms]
+  (jobs/await-ids #(catalog/in-progress? (catalog/screen catalog %)
+                                         (.containsKey ^ConcurrentHashMap running [data-dir %]))
+                  [id] wait-ms))
+
 (defn- execute! [{:keys [engine catalog data-dir]} id engine-spec rejected]
   (catalog/screen-started! catalog id)
   (try

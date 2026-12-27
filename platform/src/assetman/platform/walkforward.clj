@@ -337,6 +337,13 @@
     (jobs/await-all running wait-ms)
     (every? #(future-done? (:future %)) running)))
 
+(defn await-walk-forward
+  "Wait for the analysis, at most `wait-ms` (see backtests/await-runs)."
+  [{:keys [catalog] :as sys} id wait-ms]
+  (jobs/await-ids #(catalog/in-progress? (catalog/walk-forward catalog %)
+                                         (.containsKey ^ConcurrentHashMap drivers (driver-key sys %)))
+                  [id] wait-ms))
+
 ;; ── fold summary ────────────────────────────────────────────────────────────
 
 (defn- fold-outcome

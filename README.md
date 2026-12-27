@@ -394,6 +394,8 @@ Tools: `list_strategies`, `run_backtest`, `get_backtest` (optional trades and th
 `list_dead_letters`,
 `retry_dead_letters`. Run results include the bias, selection and holdout reports. The
 server's instructions tell agents to evaluate on the holdout once, at the end.
+A `run_*` tool that returns an unfinished run names the `get_*` tool to poll in `poll_tool`;
+with `wait_seconds` (up to 600), that tool waits for the run to finish before it answers.
 `serverInfo.version` carries the git commit that is running (`0.1.0+3f5487f1a2b3`).
 Same services as the API, so runs started by an agent show up in the web UI and vice versa.
 

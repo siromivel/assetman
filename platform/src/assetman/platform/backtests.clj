@@ -451,6 +451,14 @@
   [launched wait-ms]
   (jobs/await-all launched wait-ms))
 
+(defn await-runs
+  "Wait for the runs with these ids, whoever started them, at most `wait-ms` in total.
+  Starts nothing, and doesn't wait for a run that a restart left unfinished."
+  [{:keys [catalog] :as sys} ids wait-ms]
+  (jobs/await-ids #(catalog/in-progress? (catalog/backtest catalog %)
+                                         (.containsKey ^ConcurrentHashMap jobs (job-key sys %)))
+                  ids wait-ms))
+
 (defn submit!
   "Request a backtest. Returns the registry row plus :cached? (true when an
   identical run already exists). With :wait-ms, blocks up to that long for it to
