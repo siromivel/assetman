@@ -37,3 +37,25 @@
 (deftest missing-series
   (is (nil? (store/series-stats (temp-dir) {:source "s" :symbol "X" :interval "1d"})))
   (is (= [] (store/read-bars (temp-dir) {:source "s" :symbol "X" :interval "1d"}))))
+
+(deftest week-agreement-counts-weeks-dated-right
+  (let [dir (temp-dir)
+        daily {:source "s" :symbol "X" :interval "1d"}
+        weekly #(assoc daily :symbol % :interval "1wk")
+        monday (LocalDateTime/parse "2024-01-01T00:00")
+        weeks (range 10)
+        close #(+ 100.0 %)                                   ; of business day n
+        week-close #(close (+ 4 (* 5 %)))                    ; week n's Friday
+        week-bar (fn [n c] (assoc (bar "2024-01-01T00:00" c) :ts (.plusWeeks monday n)))
+        agree (fn [sym] (store/week-agreement dir (weekly sym) daily "2024-01-01T00:00:00" "2024-12-31T00:00:00"))]
+    (store/write-bars! dir daily (for [w weeks d (range 5)]
+                                   (assoc (bar "2024-01-01T00:00" (close (+ d (* 5 w))))
+                                          :ts (.plusDays (.plusWeeks monday w) d))))
+    (store/write-bars! dir (weekly "RIGHT") (map #(week-bar % (week-close %)) weeks))
+    (store/write-bars! dir (weekly "EARLY") (map #(week-bar % (week-close (inc %))) weeks))
+    (testing "the daily series' first and last weeks may be partial, so they aren't compared"
+      (is (= {:weeks 8 :matching 8} (agree "RIGHT"))))
+    (is (= {:weeks 8 :matching 0} (agree "EARLY")) "each bar holds the week after its date")
+    (is (= {:weeks 2 :matching 2}
+           (store/week-agreement dir (weekly "RIGHT") daily "2024-01-15T00:00:00" "2024-01-22T00:00:00")))
+    (is (nil? (agree "NONE")))))

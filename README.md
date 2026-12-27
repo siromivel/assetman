@@ -300,7 +300,8 @@ Source (per feed)                 etl.clj                              data/
   1m–1wk). To add a feed, implement `assetman.platform.source/Source` and register it in
   `system.clj/sources`.
 - **Canonical bars:** `ts` (UTC; daily bars use the exchange-local session date, weekly bars
-  the Monday their week starts on),
+  the Monday their week starts on; a run is refused when its weekly bars don't close where the
+  daily bars of their week do),
   OHLC, `adj_close` (nullable), `volume`. Defined in `bars.clj`. The engine reads them in
   `engine/src/assetman/data.py`.
 - **Incremental:** ingest fetches only what's missing, re-pulling a 2-bar overlap at the end

@@ -211,6 +211,33 @@
 
 (defn- plus-1s [^String ts] (str (.plusSeconds (java.time.LocalDateTime/parse ts) 1)))
 
+;; [data-dir weekly-key weekly-hash daily-hash] of weekly bars that passed check-weeks!.
+(defonce ^:private agreed-weeks (ConcurrentHashMap.))
+
+(defn- check-weeks!
+  "Refuse a run on weekly bars that don't close where their week's daily bars do.
+  A weekly bar dated too early shows the strategy prices from its future, and the
+  engine can't tell: it goes by the dates. One odd week (a feed's correction) or 5%
+  of them is let through."
+  [{:keys [data-dir]} {:keys [offline]} plan data]
+  (when-not offline
+    (let [base (into {} (for [s (:series plan) :when (and (= "base" (:alias s)) (= "1d" (:interval s)))]
+                          [(:ticker s) s]))]
+      (doseq [{:keys [ticker interval first last missing] :as s} (:series plan)
+              :when (and (= "1wk" interval) (not= "base" (:alias s)) (not missing) first (base ticker))
+              :let [series (select-keys s [:source :symbol :interval])
+                    k [data-dir series (:hash (data (str ticker "@1wk"))) (:hash (data ticker))]]
+              :when (not (.containsKey ^ConcurrentHashMap agreed-weeks k))]
+        (let [{:keys [weeks matching] :or {weeks 0 matching 0}}
+              (store/week-agreement data-dir series (assoc series :interval "1d") first last)]
+          (when (> (- weeks matching) (max 1 (* 0.05 weeks)))
+            (throw (bad-request (str "the weekly bars of " (:source s) "/" (:symbol s) " don't match its daily bars: "
+                                     matching " of " weeks " weeks close where their last day does. They may be dated "
+                                     "wrong, which would show the strategy future prices. Download them again: "
+                                     "ingest " (:symbol s) " with interval 1wk and force")
+                                {:series series :weeks weeks :matching matching})))
+          (.put ^ConcurrentHashMap agreed-weeks k true))))))
+
 (defn- data-fingerprint
   "Fingerprint of exactly the bars the run reads (per the engine's plan: warmup
   included, still-forming bars excluded), keyed ticker or ticker@interval."
@@ -303,6 +330,7 @@
         requested (:params spec)
         spec (cond-> spec (seq canon) (update :params merge canon))
         data (data-fingerprint sys spec plan)
+        _ (check-weeks! sys spec plan data)
         version (engine/code-version engine)]
     {:id (content-id {:spec spec :data data :engine version})
      :spec spec :data data :engine-version version

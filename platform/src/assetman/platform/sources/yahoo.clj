@@ -6,7 +6,7 @@
             [assetman.platform.source :as source]
             [clojure.string :as str])
   (:import (java.net URLEncoder)
-           (java.time DayOfWeek Duration Instant LocalDate ZoneId)
+           (java.time DayOfWeek Duration Instant LocalDate ZoneId ZoneOffset)
            (java.time.temporal TemporalAdjusters)))
 
 (def ^:private base-url "https://query1.finance.yahoo.com/v8/finance/chart/")
@@ -17,6 +17,30 @@
 
 (defn- week-start ^LocalDate [^LocalDate d]
   (.with d (TemporalAdjusters/previousOrSame DayOfWeek/MONDAY)))
+
+(defn whole-weeks
+  "A weekly request widened to whole Monday-to-Sunday weeks (never past now). Yahoo's
+  weeks start on the weekday the request does: asked from a Saturday, it returns
+  Saturday-to-Friday bars, and dating those by their Monday shows a strategy the
+  prices of the week after."
+  [{:keys [^Instant start ^Instant end] :as req} ^Instant now]
+  (let [monday #(.toInstant (.atStartOfDay (week-start (bars/instant->date %))) ZoneOffset/UTC)
+        week-end (if (= end (monday end)) end (monday (.plus end (Duration/ofDays 7))))]
+    (assoc req :start (monday start) :end (if (.isAfter ^Instant week-end now) now week-end))))
+
+(defn- check-mondays!
+  "Weekly records must be dated Mondays, except the last, which can be the week in
+  progress. Any other date means other weeks than ours, so nothing is kept."
+  [recs]
+  (when-let [odd (seq (for [{:strs [t tz]} (butlast recs)
+                            :when t
+                            :let [d (local-date t tz)]
+                            :when (not= d (week-start d))]
+                        d))]
+    (throw (ex-info (str "weekly bars must be dated Mondays; " (count odd) " of " (count recs)
+                         " aren't, e.g. " (first odd) " (" (.getDayOfWeek ^LocalDate (first odd)) ")")
+                    {:stage :parse})))
+  recs)
 
 (defn- last-per-week
   "Yahoo appends the in-progress week as an extra bar stamped with the latest
@@ -101,16 +125,17 @@
       (Instant/parse "2000-01-01T00:00:00Z")))
   (windows [_ {:keys [interval] :as req}]
     (source/time-windows req (if (= "1h" interval) (Duration/ofDays 180) (Duration/ofDays 36500))))
-  (fetch [_ {:keys [symbol interval ^Instant start ^Instant end]}]
-    (check-error!
-     (try
-       (http/get-json (str base-url (URLEncoder/encode ^String symbol "UTF-8"))
-                      {"period1" (.getEpochSecond start)
-                       "period2" (.getEpochSecond end)
-                       "interval" (api-interval interval)
-                       "events" "div,splits"
-                       "includeAdjustedClose" "true"})
-       (catch clojure.lang.ExceptionInfo e (throw (fetch-error symbol e))))))
+  (fetch [_ {:keys [symbol interval] :as req}]
+    (let [{:keys [^Instant start ^Instant end]} (if (= "1wk" interval) (whole-weeks req (Instant/now)) req)]
+      (check-error!
+       (try
+         (http/get-json (str base-url (URLEncoder/encode ^String symbol "UTF-8"))
+                        {"period1" (.getEpochSecond start)
+                         "period2" (.getEpochSecond end)
+                         "interval" (api-interval interval)
+                         "events" "div,splits"
+                         "includeAdjustedClose" "true"})
+         (catch clojure.lang.ExceptionInfo e (throw (fetch-error symbol e)))))))
   (records [_ {:keys [interval]} payload]
     (let [r   (get-in (check-error! payload) ["chart" "result" 0])
           tz  (get-in r ["meta" "exchangeTimezoneName"])
@@ -122,7 +147,7 @@
                               "low" (get-in q ["low" i]) "close" (get-in q ["close" i])
                               "volume" (get-in q ["volume" i]) "adjclose" (get adj i)})
                            (get r "timestamp"))
-        (= "1wk" interval) last-per-week)))
+        (= "1wk" interval) (-> check-mondays! last-per-week))))
   (record->bar [_ {:keys [interval]} rec]
     (let [missing (filterv #(nil? (get rec %)) ["t" "open" "high" "low" "close" "volume"])]
       (when (seq missing)

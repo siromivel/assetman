@@ -186,3 +186,39 @@
                 "Check the ticker and source (or set missing_data=exclude)")
            (ex-message e)))
     (is (empty? (catalog/dead-letters (:catalog sys) {})))))
+
+(deftest weekly-bars-that-hold-other-weeks-are-refused
+  (let [state (stub/new-state)
+        sys (open-system {:engine (stub/stub state)})
+        weekly (assoc series :interval "1wk")
+        monday (LocalDate/parse "2024-01-01")
+        write! (fn [s bs]
+                 (store/write-bars! (:data-dir sys) s bs)
+                 (catalog/upsert-series! (:catalog sys) s (store/series-stats (:data-dir sys) s)))
+        bar (fn [^LocalDate d c] {:ts (.atStartOfDay d) :open c :high c :low c :close c :adj-close nil :volume 1.0})
+        sunday-close #(+ 106.0 (* 7 %))
+        write-weeks! (fn [shift] (write! weekly (for [w (range 20)]
+                                                  (bar (.plusWeeks monday w) (sunday-close (+ w shift))))))
+        submit #(try (bt/submit! sys req wait) (catch clojure.lang.ExceptionInfo e e))]
+    (write! series (for [d (range 140)] (bar (.plusDays monday d) (+ 100.0 d))))
+    (testing "without weekly bars in its plan, a run isn't checked"
+      (write-weeks! 1)
+      (is (= "done" (:status (submit)))))
+    (swap! state assoc :weekly true)
+    (testing "bars dated a week early would show the strategy its future"
+      (let [e (submit)]
+        (is (= :bad-request (:type (ex-data e))))
+        (is (= [18 0] ((juxt :weeks :matching) (ex-data e))))
+        (is (re-find #"weekly bars of yahoo/SPY don't match its daily bars: 0 of 18" (str (ex-message e))))
+        (is (= 1 (count (:calls @state))) "nothing ran")))
+    (testing "downloading them again is enough"
+      (Thread/sleep 5) ; distinct ingested_at
+      (write-weeks! 0)
+      (is (= "done" (:status (submit)))))
+    (testing "one odd week is let through, two in 18 aren't"
+      (Thread/sleep 5)
+      (write! weekly [(bar (.plusWeeks monday 5) 1.0)])
+      (is (= "done" (:status (submit))))
+      (Thread/sleep 5)
+      (write! weekly [(bar (.plusWeeks monday 6) 1.0)])
+      (is (= :bad-request (:type (ex-data (submit))))))))

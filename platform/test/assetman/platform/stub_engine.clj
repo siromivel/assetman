@@ -37,7 +37,8 @@
 
 (defn stub
   "state atom keys: :calls (vector of specs), :version, :fail? , :latch (promise to block on),
-  :trades (every run's trade count, default 3), :equity (fn of the spec, a run's equity curve)"
+  :trades (every run's trade count, default 3), :equity (fn of the spec, a run's equity curve),
+  :weekly (runs also read each ticker's weekly bars)"
   [state]
   (reify engine/Engine
     (run-backtest [_ spec]
@@ -67,7 +68,10 @@
         {:passed (count (filter :passed cells)) :failed (count (remove :passed cells))
          :passing_grid {"fast" (vec (keep #(when (:passed %) (get-in % [:params "fast"])) cells))}
          :cells (vec cells)}))
-    (plan [_ spec] (stub-plan spec))
+    (plan [_ spec]
+      (let [{:keys [series] :as p} (stub-plan spec)]
+        (cond-> p
+          (:weekly @state) (assoc :series (into series (map #(assoc % :alias "trend" :interval "1wk") series))))))
     (code-version [_] (:version @state "v1"))))
 
 (defn new-state [] (atom {:calls [] :version "v1"}))
