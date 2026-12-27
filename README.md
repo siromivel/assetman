@@ -310,6 +310,8 @@ Source (per feed)                 etl.clj                              data/
 - **Storage:** writes merge into year files through DuckDB and replace them atomically.
   The newest ingest of a timestamp wins. A lock file per series (`data/locks/`) keeps a
   CLI ingest and the server from overwriting each other's writes.
+  `data/locks/workers.lock` shows which processes still run (see Execution below), so don't
+  delete it while one does.
 - **Background ingest:** ingests run one at a time on their own worker. Each is recorded
   right away as an ingest run (`queued` → `running` → `ok`/`partial`/`failed`, or
   `interrupted` if its process died), and an identical request already in flight is
@@ -357,6 +359,12 @@ the HTTP API and the MCP server all share it.
 - **Execution:** runs go through a single background worker. The embedded engine
   holds Python's GIL, so more workers wouldn't help. Concurrent identical requests share
   one execution. Failed runs, and runs whose owning process died, run again on resubmit.
+  Each process holds a kernel lock on its own byte of `data/locks/workers.lock` while it lives,
+  so a restarted or replaced container's runs are known to be cut off, and those of other
+  processes and containers on the data directory aren't. Like SQLite's WAL mode, this needs
+  them all on one machine, with a file system that shares locks. Runs that a version without
+  this lock left in a container since replaced can't be checked: they count as running until a
+  day after that version was last asked for them, then run again on resubmit.
 
 ## MCP, HTTP API and web UI
 
