@@ -32,3 +32,15 @@
       (doseq [{fut :future} jobs :when fut]
         (try (.get ^Future fut (max 0 (- deadline (System/currentTimeMillis))) TimeUnit/MILLISECONDS)
              (catch TimeoutException _ nil))))))
+
+(defn await-ids
+  "Wait until `in-progress?` is false of each id, at most `wait-ms` in total. For jobs known
+  only by id, which another request or process may have started, so there may be no future."
+  [in-progress? ids wait-ms]
+  (let [deadline (+ (System/currentTimeMillis) (long wait-ms))]
+    (loop [ids (seq ids)]
+      (let [left (- deadline (System/currentTimeMillis))]
+        (when (and ids (pos? left))
+          (if (in-progress? (first ids))
+            (do (Thread/sleep (long (min 300 left))) (recur ids))
+            (recur (next ids))))))))

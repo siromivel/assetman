@@ -13,6 +13,7 @@
             [assetman.platform.catalog :as catalog]
             [assetman.platform.etl :as etl]
             [assetman.platform.ingest :as ingest]
+            [assetman.platform.jobs :as jobs]
             [assetman.platform.refresh :as refresh]
             [assetman.platform.lockbox :as lockbox]
             [assetman.platform.schemas :as schemas]
@@ -88,6 +89,19 @@ candidates.")
   [args]
   (cond-> (dissoc args :symbol) (:symbol args) (assoc :symbols (symbols-arg args))))
 
+(def ^:private poll-wait
+  "wait_seconds of the get_* tools, for a run that may be unfinished."
+  [:wait_seconds {:optional true
+                  :description (str "If it's unfinished, wait up to this long for it to finish, then return "
+                                    "it as it is (default 0). One long wait is cheaper than many polls. Returns early, "
+                                    "still queued/running, if a restart cut the run off")}
+   [:int {:min 0 :max 600}]])
+
+(defn- with-poll-tool
+  "Name the tool to poll in a run_* tool's reply when the run is unfinished."
+  [run tool]
+  (cond-> run (jobs/pending? (:status run)) (assoc :poll_tool tool)))
+
 (defn tools
   "Tool definitions: MCP metadata + :handler (fn [sys args] -> JSON-able value)."
   []
@@ -122,7 +136,7 @@ candidates.")
                       "Use `universe` for point-in-time membership. "
                       "Returns the stored result if an identical run "
                       "exists. If the run doesn't finish within wait_seconds, the status is "
-                      "queued/running; poll get_backtest with the returned id.")
+                      "queued/running and poll_tool names the tool to poll with the returned id (get_backtest).")
     :inputSchema (input-schema
                   (-> schemas/BacktestRequest
                       (mu/optional-keys [:symbols])
@@ -135,8 +149,9 @@ candidates.")
                (let [req (-> args
                              (dissoc :wait_seconds :symbol)
                              (assoc :symbols (symbols-arg args)))]
-                 (run-summary (backtests/submit! sys req {:wait-ms (* 1000 (or wait_seconds 120))
-                                                          :result? true}))))}
+                 (-> (backtests/submit! sys req {:wait-ms (* 1000 (or wait_seconds 120)) :result? true})
+                     run-summary
+                     (with-poll-tool "get_backtest"))))}
 
    {:name "get_backtest"
     :title "Get backtest"
@@ -145,13 +160,15 @@ candidates.")
     :inputSchema (input-schema
                   [:map
                    [:id :string]
+                   poll-wait
                    [:trades {:optional true :description "Include up to this many trades (default 0)"}
                     [:int {:min 0 :max 5000}]]
                    [:equity_points {:optional true
                                     :description "Include the equity + buy&hold curve thinned to ~N points (default 0)"}
                     [:int {:min 0 :max 5000}]]])
     :annotations {:readOnlyHint true}
-    :handler (fn [sys {:keys [id trades equity_points]}]
+    :handler (fn [sys {:keys [id trades equity_points wait_seconds]}]
+               (backtests/await-runs sys [id] (* 1000 (or wait_seconds 0)))
                (let [run (backtests/get-run sys id {:result? true
                                                     :max-points (when (pos? (or equity_points 0))
                                                                   equity_points)})]
@@ -186,7 +203,7 @@ candidates.")
                       "strategy rejects, or that are the same backtest as an earlier cell (a swept param "
                       "with no effect given the others), are counts.skipped, with the reason as the cell's "
                       "error, and aren't trials. The best cell has a warning when it traded at most once. "
-                      "If not finished within wait_seconds, poll get_sweep.")
+                      "If not finished within wait_seconds, poll get_sweep (named in poll_tool) with the id.")
     :inputSchema (input-schema
                   (-> schemas/SweepRequest
                       (mu/merge symbol-shorthand)
@@ -194,14 +211,16 @@ candidates.")
                                        [:int {:min 0 :max 600}]]])))
     :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
     :handler (fn [sys {:keys [wait_seconds] :as args}]
-               (sweeps/submit! sys (with-symbols (dissoc args :wait_seconds)) {:wait-ms (* 1000 (or wait_seconds 300))}))}
+               (-> (sweeps/submit! sys (with-symbols (dissoc args :wait_seconds)) {:wait-ms (* 1000 (or wait_seconds 300))})
+                   (with-poll-tool "get_sweep")))}
 
    {:name "get_sweep"
     :title "Get sweep"
     :description "A sweep by id: every cell's params, status and metrics, and the best cell."
-    :inputSchema (input-schema [:map [:id :string]])
+    :inputSchema (input-schema [:map [:id :string] poll-wait])
     :annotations {:readOnlyHint true}
-    :handler (fn [sys {:keys [id]}]
+    :handler (fn [sys {:keys [id wait_seconds]}]
+               (sweeps/await-sweep sys id (* 1000 (or wait_seconds 0)))
                (or (sweeps/get-sweep sys id)
                    (throw (ex-info (str "no sweep " id) {:type :bad-request}))))}
 
@@ -217,7 +236,7 @@ candidates.")
                       "cells has each setting's numbers and why it failed. skipped counts the combinations "
                       "the strategy rejects, which aren't run; skipped_cells says why. Passing isn't evidence of an edge. "
                       "One ticker, at most 60 settings; a few minutes. If not finished within wait_seconds, "
-                      "poll get_screen.")
+                      "poll get_screen (named in poll_tool) with the id.")
     :inputSchema (input-schema
                   (-> schemas/ScreenRequest
                       (mu/merge symbol-shorthand)
@@ -225,15 +244,16 @@ candidates.")
                                        [:int {:min 0 :max 600}]]])))
     :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
     :handler (fn [sys {:keys [wait_seconds] :as args}]
-               (screens/submit! sys (with-symbols (dissoc args :wait_seconds))
-                                {:wait-ms (* 1000 (or wait_seconds 300))}))}
+               (-> (screens/submit! sys (with-symbols (dissoc args :wait_seconds)) {:wait-ms (* 1000 (or wait_seconds 300))})
+                   (with-poll-tool "get_screen")))}
 
    {:name "get_screen"
     :title "Get screen"
     :description "A screen by id: status, the grid that passed, every setting's numbers, and the combinations skipped."
-    :inputSchema (input-schema [:map [:id :string]])
+    :inputSchema (input-schema [:map [:id :string] poll-wait])
     :annotations {:readOnlyHint true}
-    :handler (fn [sys {:keys [id]}]
+    :handler (fn [sys {:keys [id wait_seconds]}]
+               (screens/await-screen sys id (* 1000 (or wait_seconds 0)))
                (or (screens/get-screen sys id)
                    (throw (ex-info (str "no screen " id) {:type :bad-request}))))}
 
@@ -251,25 +271,28 @@ candidates.")
                       "which idle cash earns (annual_return_pct, risk_free_pct and invested_pct as in "
                       "run_backtest). metrics.closed_trades counts the exits; metrics.trades also "
                       "counts a position held across test windows once per window. "
-                      "If not finished within wait_seconds, poll get_walk_forward.")
+                      "If not finished within wait_seconds, poll get_walk_forward (named in poll_tool) with the id.")
     :inputSchema (input-schema
                   (mu/merge (mu/merge schemas/WalkForwardRequest symbol-shorthand)
                             [:map [:wait_seconds {:optional true :description "How long to wait (default 300)"}
                                    [:int {:min 0 :max 600}]]]))
     :annotations {:readOnlyHint false :destructiveHint false :idempotentHint true :openWorldHint true}
     :handler (fn [sys {:keys [wait_seconds] :as args}]
-               (dissoc (walkforward/submit! sys (with-symbols (dissoc args :wait_seconds)) {:wait-ms (* 1000 (or wait_seconds 300))})
-                       :equity))}
+               (-> (walkforward/submit! sys (with-symbols (dissoc args :wait_seconds)) {:wait-ms (* 1000 (or wait_seconds 300))})
+                   (dissoc :equity)
+                   (with-poll-tool "get_walk_forward")))}
 
    {:name "get_walk_forward"
     :title "Get walk-forward"
     :description "A walk-forward analysis by id: status, folds and picks, out-of-sample metrics."
     :inputSchema (input-schema [:map [:id :string]
+                                poll-wait
                                 [:equity_points {:optional true
                                                  :description "Include the stitched equity curve thinned to ~N points"}
                                  [:int {:min 0 :max 5000}]]])
     :annotations {:readOnlyHint true}
-    :handler (fn [sys {:keys [id equity_points]}]
+    :handler (fn [sys {:keys [id equity_points wait_seconds]}]
+               (walkforward/await-walk-forward sys id (* 1000 (or wait_seconds 0)))
                (let [r (or (walkforward/get-walk-forward sys id {:max-points (when (pos? (or equity_points 0))
                                                                                 equity_points)})
                            (throw (ex-info (str "no walk-forward " id) {:type :bad-request})))]

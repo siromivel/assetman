@@ -129,6 +129,11 @@
 (defn get-sweep [{:keys [catalog] :as sys} id]
   (some->> (catalog/sweep catalog id) (summarize sys)))
 
+(defn await-sweep
+  "Wait for the sweep's runs, at most `wait-ms` (see backtests/await-runs)."
+  [{:keys [catalog] :as sys} id wait-ms]
+  (backtests/await-runs sys (distinct (keep :run (:cells (catalog/sweep catalog id)))) wait-ms))
+
 (defn list-sweeps [{:keys [catalog] :as sys} opts]
   (mapv #(dissoc (summarize sys %) :cells) (catalog/sweeps catalog opts)))
 

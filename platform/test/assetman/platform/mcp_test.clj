@@ -1,12 +1,15 @@
 (ns assetman.platform.mcp-test
   (:require [assetman.platform.api :as api]
+            [assetman.platform.catalog :as catalog]
             [assetman.platform.mcp :as mcp]
+            [assetman.platform.stub-engine :as stub]
             [assetman.platform.test-util :refer [add-dead-letters! seeded-system with-temp-dirs]]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [jsonista.core :as json]
             [ring.mock.request :as mock])
-  (:import (java.io BufferedReader StringReader StringWriter)))
+  (:import (java.io BufferedReader StringReader StringWriter)
+           (java.util.concurrent ExecutorService)))
 
 (use-fixtures :each with-temp-dirs)
 
@@ -145,6 +148,68 @@
     (is (nil? (:equity r)) "equity only on request")
     (is (= 4 (count (get-in (call-tool sys "get_walk_forward" {:id (:id r) :equity_points 100})
                             [:structuredContent :equity :values]))))))
+
+;; what a promise or future gives, or ::waiting while there's nothing yet
+(defn- within [ms ref] (deref ref ms ::waiting))
+
+(deftest polling-unfinished-runs
+  (doseq [[run-tool get-tool args] [["run_backtest" "get_backtest" {}]
+                                    ["run_sweep" "get_sweep" {:grid {:fast [5 10]}}]
+                                    ["run_screen" "get_screen" {:grid {:fast [5 10]}}]
+                                    ["run_walk_forward" "get_walk_forward" {:grid {:fast [5 10]} :train "10d" :test "5d"}]]]
+    (testing run-tool
+      (let [state (stub/new-state)
+            {:keys [^ExecutorService executor] :as sys} (seeded-system state)
+            gate (promise)
+            run #(call-tool sys run-tool (merge {:strategy "ma_crossover" :symbol "SPY" :wait_seconds %} args))
+            poll #(call-tool sys get-tool (merge {:id %1} %2))]
+        (try
+          (.submit executor ^Callable (fn [] @gate)) ; hold the worker, so nothing finishes yet
+          (let [{:keys [id status poll_tool]} (:structuredContent (run 0))
+                unfinished? #(and (false? (:isError %)) (= status (get-in % [:structuredContent :status])))]
+            (is (#{"queued" "running"} status))
+            (is (= get-tool poll_tool))
+            (is (unfinished? (poll id {})) "doesn't wait by default")
+            (let [t0 (System/nanoTime)]
+              (is (unfinished? (poll id {:wait_seconds 1})) "the current status at the deadline, not an error")
+              (is (<= 1000 (quot (- (System/nanoTime) t0) 1000000))))
+            (let [waiting (future (poll id {:wait_seconds 600}))]
+              (is (= ::waiting (within 500 waiting)))
+              (deliver gate true)
+              (is (= [id "done"] ((juxt :id :status) (:structuredContent (within 30000 waiting))))))
+            (let [calls (count (:calls @state))
+                  again (:structuredContent (run 60))]
+              (is (= [id "done"] ((juxt :id :status) again)))
+              (is (not (contains? again :poll_tool)) "a finished result is unchanged")
+              (is (= "done" (get-in (within 30000 (future (poll id {:wait_seconds 600}))) [:structuredContent :status])))
+              (is (= calls (count (:calls @state))))))
+          (finally (deliver gate true)))))))
+
+(deftest waiting-for-runs-this-process-does-not-have
+  (let [state (stub/new-state)
+        {:keys [catalog] :as sys} (seeded-system state)
+        [pid host] (str/split catalog/this-worker #"@" 2)
+        spec {:strategy "ma_crossover" :symbols ["SPY"] :source "yahoo" :interval "1d" :params {}}
+        claim! #(catalog/claim-backtest! catalog {:id %1 :spec spec :data {} :engine-version "v1" :worker %2})
+        poll #(future (call-tool sys %1 {:id %2 :wait_seconds 600}))]
+    (testing "an unknown id is an error at once"
+      (doseq [tool ["get_backtest" "get_sweep" "get_screen" "get_walk_forward"]]
+        (is (true? (:isError (within 10000 (poll tool "nope")))) tool)))
+    (testing "a run that a restart left unfinished is returned as it is: nothing will finish it"
+      (claim! "dead" (str "999999999@" host))
+      (claim! "same-pid" catalog/this-worker)
+      (doseq [id ["dead" "same-pid"]]
+        (is (= "queued" (get-in (within 10000 (poll "get_backtest" id)) [:structuredContent :status])) id)))
+    (testing "so is an interrupted walk-forward"
+      (catalog/put-walk-forward! catalog {:id "wf" :spec spec :config {} :folds [] :worker (str "999999999@" host)})
+      (is (= "interrupted" (get-in (within 10000 (poll "get_walk_forward" "wf")) [:structuredContent :status]))))
+    (testing "a run in another process is waited for"
+      (claim! "elsewhere" (str pid "@another-" host))
+      (let [waiting (poll "get_backtest" "elsewhere")]
+        (is (= ::waiting (within 500 waiting)))
+        (catalog/backtest-finished! catalog "elsewhere" {:status "failed" :error "boom" :duration-ms 1})
+        (is (= "failed" (get-in (within 30000 waiting) [:structuredContent :status])))))
+    (is (empty? (:calls @state)) "waiting starts nothing")))
 
 (deftest dead-letter-tools
   (let [sys (seeded-system)

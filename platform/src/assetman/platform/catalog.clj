@@ -498,6 +498,14 @@
               (not= worker this-worker)
               (not (.isPresent (ProcessHandle/of (parse-long pid))))))))
 
+(defn in-progress?
+  "Whether a queued/running row can still finish by itself. `here?` says whether this process
+  has its job: a row with our own worker id but no job here is from before a restart (in a
+  container the process gets the same pid again)."
+  [{:keys [status worker] :as row} here?]
+  (and (jobs/pending? status)
+       (or here? (not (or (= worker this-worker) (orphaned? row))))))
+
 (defn claim-backtest!
   "Register a request for run `id`. Inserts a queued row if new; re-queues a failed
   or orphaned run; otherwise just counts the request. Returns {:row .. :enqueue? bool}."
