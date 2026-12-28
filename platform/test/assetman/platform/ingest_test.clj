@@ -60,7 +60,7 @@
 
 (deftest runs-from-a-dead-process-are-interrupted
   (let [sys (fake-system (new-state))
-        host (second (str/split catalog/this-worker #"@" 2))
+        host (second (str/split catalog/this-worker #"[@#]"))
         id (catalog/start-run! (:catalog sys) spy {:status "running" :worker (str "999999999@" host)})]
     (is (= "interrupted" (:status (ingest/get-run sys id))))
     (is (= ["interrupted"] (map :status (ingest/list-runs sys {:active? true}))))))

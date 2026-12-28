@@ -339,10 +339,8 @@
 
 (defn await-walk-forward
   "Wait for the analysis, at most `wait-ms` (see backtests/await-runs)."
-  [{:keys [catalog] :as sys} id wait-ms]
-  (jobs/await-ids #(catalog/in-progress? (catalog/walk-forward catalog %)
-                                         (.containsKey ^ConcurrentHashMap drivers (driver-key sys %)))
-                  [id] wait-ms))
+  [{:keys [catalog]} id wait-ms]
+  (jobs/await-ids #(catalog/in-progress? (catalog/walk-forward catalog %)) [id] wait-ms))
 
 ;; ── fold summary ────────────────────────────────────────────────────────────
 
@@ -394,11 +392,7 @@
                                   :test_status (:status t)
                                   :test_metrics (:metrics t))))
                        (:folds wf))
-           status (if (and (= "running" (:status wf))
-                           (not (.containsKey ^ConcurrentHashMap drivers (driver-key sys id)))
-                           (catalog/orphaned? {:status "running" :worker (:worker wf)}))
-                    "interrupted"
-                    (:status wf))
+           status (if (catalog/orphaned? wf) "interrupted" (:status wf))
            tests (filter #(= "done" (:test_status %)) folds)
            stitched (when (= "done" status)
                       (stitch (mapv #(results/read-result data-dir (:test_run %)) tests) (init-cash wf)))
@@ -454,9 +448,12 @@
           existing (catalog/walk-forward catalog id)]
       (catalog/put-walk-forward! catalog {:id id :spec spec :config config :folds folds*
                                           :worker catalog/this-worker})
-      (when-not (= "done" (:status existing))
+      ;; another process's driver keeps the row: taking it over would show the analysis as
+      ;; interrupted once this process ends
+      (when-not (or (= "done" (:status existing)) (catalog/running-elsewhere? existing))
         (start-driver! sys id))
       (when wait-ms
-        (when-let [d (.get ^ConcurrentHashMap drivers (driver-key sys id))]
-          (deref d wait-ms nil)))
+        (if-let [d (.get ^ConcurrentHashMap drivers (driver-key sys id))]
+          (deref d wait-ms nil)
+          (await-walk-forward sys id wait-ms)))
       (get-walk-forward sys id))))

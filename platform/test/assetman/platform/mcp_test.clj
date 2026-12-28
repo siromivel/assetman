@@ -188,7 +188,7 @@
 (deftest waiting-for-runs-this-process-does-not-have
   (let [state (stub/new-state)
         {:keys [catalog] :as sys} (seeded-system state)
-        [pid host] (str/split catalog/this-worker #"@" 2)
+        [pid host] (str/split catalog/this-worker #"[@#]")
         spec {:strategy "ma_crossover" :symbols ["SPY"] :source "yahoo" :interval "1d" :params {}}
         claim! #(catalog/claim-backtest! catalog {:id %1 :spec spec :data {} :engine-version "v1" :worker %2})
         poll #(future (call-tool sys %1 {:id %2 :wait_seconds 600}))]
@@ -197,9 +197,7 @@
         (is (true? (:isError (within 10000 (poll tool "nope")))) tool)))
     (testing "a run that a restart left unfinished is returned as it is: nothing will finish it"
       (claim! "dead" (str "999999999@" host))
-      (claim! "same-pid" catalog/this-worker)
-      (doseq [id ["dead" "same-pid"]]
-        (is (= "queued" (get-in (within 10000 (poll "get_backtest" id)) [:structuredContent :status])) id)))
+      (is (= "queued" (get-in (within 10000 (poll "get_backtest" "dead")) [:structuredContent :status]))))
     (testing "so is an interrupted walk-forward"
       (catalog/put-walk-forward! catalog {:id "wf" :spec spec :config {} :folds [] :worker (str "999999999@" host)})
       (is (= "interrupted" (get-in (within 10000 (poll "get_walk_forward" "wf")) [:structuredContent :status]))))

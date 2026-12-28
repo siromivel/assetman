@@ -2,12 +2,16 @@
   "SQLite catalog: ingest runs, series coverage and the dead-letter queue.
   SQLite (WAL) so the API server and CLI processes can use it concurrently."
   (:require [assetman.platform.jobs :as jobs]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [jsonista.core :as json]
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs])
   (:import (java.lang ProcessHandle)
-           (java.time Instant)))
+           (java.nio.channels FileChannel)
+           (java.nio.file OpenOption StandardOpenOption)
+           (java.time Duration Instant)
+           (java.util.concurrent ConcurrentHashMap)))
 
 (def ^:private opts {:builder-fn rs/as-unqualified-lower-maps})
 
@@ -40,7 +44,7 @@
       metrics TEXT, error TEXT, result_bytes INTEGER,
       created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, duration_ms INTEGER,
       requests INTEGER NOT NULL DEFAULT 1, last_requested_at TEXT NOT NULL,
-      worker TEXT)                               -- pid@host executing a queued/running run"
+      worker TEXT)                               -- who executes a queued/running run (see this-worker)"
    "CREATE INDEX IF NOT EXISTS backtests_recent ON backtests (last_requested_at)"
    "CREATE INDEX IF NOT EXISTS backtests_family ON backtests (strategy, interval, symbols)"
    ;; Point-in-time universes: members with the dates they joined/left (JSON array of
@@ -103,7 +107,99 @@
           :when (not (cols column))]
     (jdbc/execute! ds [ddl])))
 
+;; ── workers ──────────────────────────────────────────────────────────────────
+
+(def ^:private this-process
+  (str (.pid (ProcessHandle/current)) "@" (.getHostName (java.net.InetAddress/getLocalHost))))
+
+;; This process's byte in the worker lock files: random, so no later process has the same one.
+(defonce ^:private this-slot (unsigned-bit-shift-right (.getMostSignificantBits (random-uuid)) 2))
+
+(def this-worker
+  "This process in a row's `worker`: pid@host#slot. The slot tells whether the process still
+  runs (see hold-slot!); pid and host are for people, since a container's next process has the
+  same pid, and other containers' pids can't be seen."
+  (str this-process "#" this-slot))
+
+;; canonical path of a worker lock file -> its channel, open for the life of the process: closing
+;; any channel on the file would give up our lock (POSIX), and so would its garbage collection.
+(defonce ^:private worker-locks (ConcurrentHashMap.))
+
+(defn- hold-slot!
+  "Lock our slot, one byte of <data-dir>/locks/workers.lock, until this process ends. The
+  kernel drops the lock however the process dies, and other processes on the machine see it
+  from any container that shares the directory, as they do SQLite's own locks."
+  [data-dir]
+  (.computeIfAbsent ^ConcurrentHashMap worker-locks (.getCanonicalPath (io/file data-dir "locks" "workers.lock"))
+                    (fn [path]
+                      (io/make-parents path)
+                      (doto (FileChannel/open (.toPath (io/file path))
+                                              (into-array OpenOption [StandardOpenOption/CREATE StandardOpenOption/READ
+                                                                      StandardOpenOption/WRITE]))
+                        (.lock this-slot 1 false)))))
+
+(defn- slot-held?
+  "Whether the process with this slot still runs. Looks in every data dir open here (a server
+  has one). The probe is a shared lock, so processes probing at once don't see each other."
+  [slot]
+  (or (= slot this-slot)
+      (boolean (some (fn [^FileChannel ch]
+                       (locking ch ; one JVM can't take the same lock twice
+                         (if-let [l (.tryLock ch slot 1 true)]
+                           (.release l)
+                           true)))
+                     (vals worker-locks)))))
+
+(defn- worker-slot [worker]
+  (some->> worker (re-find #"#(\d+)$") second parse-long))
+
+(def ^:private unverifiable-for
+  "How long a row whose worker can't be checked counts as running after it was last asked for.
+  Longer than any CLI command waits for its run."
+  (Duration/ofDays 1))
+
+(defn- slotless-gone?
+  "Whether the worker of a queued/running row from before slots (pid@host, or none) is gone. On
+  our host its pid tells; our own pid is an earlier process's, as we write a slot. Elsewhere
+  (e.g. a container since replaced) nothing does, so only the row's age."
+  [{:keys [worker last_requested_at started_at]}]
+  (let [[pid host] (some-> worker (str/split #"@" 2))]
+    (if (= host (second (str/split this-process #"@" 2)))
+      (or (= worker this-process)
+          (not (.isPresent (ProcessHandle/of (parse-long pid)))))
+      (when-let [ts (or last_requested_at started_at)]
+        (.isBefore (Instant/parse ts) (.minus (Instant/now) ^Duration unverifiable-for))))))
+
+(defn orphaned?
+  "A queued/running row whose worker process no longer exists (crashed CLI, restarted server,
+  replaced container), so nothing will finish it."
+  [{:keys [status worker] :as row}]
+  (and (jobs/pending? status)
+       (if-let [slot (worker-slot worker)]
+         (not (slot-held? slot))
+         (boolean (slotless-gone? row)))))
+
+(defn in-progress?
+  "Whether a queued/running row can still finish by itself."
+  [{:keys [status] :as row}]
+  (and (jobs/pending? status) (not (orphaned? row))))
+
+(defn running-elsewhere?
+  "Whether another process is known to be working on the row."
+  [{:keys [status worker]}]
+  (let [slot (worker-slot worker)]
+    (and (jobs/pending? status) (some? slot) (not= slot this-slot) (slot-held? slot))))
+
+(defn- requested-at
+  "last_requested_at for another request of `row`. Unchanged while only the row's age can tell
+  that its worker is gone (see slotless-gone?), or asking again would keep it alive."
+  [{:keys [status worker last_requested_at]}]
+  (if (and (jobs/pending? status) (not (worker-slot worker)))
+    last_requested_at
+    (now)))
+
 (defn open! [path]
+  (hold-slot! (.getParentFile (.getCanonicalFile (io/file path))))
   (let [ds (jdbc/get-datasource {:dbtype "sqlite" :dbname (str path) :busy_timeout 5000
                                     ;; take the write lock at BEGIN: a read-then-write transaction
                                     ;; can't be upgraded once another connection has written (WAL)
@@ -485,27 +581,6 @@
 (defn delete-universe! [ds name]
   (pos? (:next.jdbc/update-count (jdbc/execute-one! ds ["DELETE FROM universes WHERE name=?" name]))))
 
-(def this-worker
-  (str (.pid (ProcessHandle/current)) "@" (.getHostName (java.net.InetAddress/getLocalHost))))
-
-(defn orphaned?
-  "A queued/running run whose worker process on this host no longer exists (crashed
-  CLI, restarted server). Runs owned by other hosts are left alone."
-  [{:keys [status worker]}]
-  (and (jobs/pending? status)
-       (let [[pid host] (some-> worker (str/split #"@" 2))]
-         (and (= host (second (str/split this-worker #"@" 2)))
-              (not= worker this-worker)
-              (not (.isPresent (ProcessHandle/of (parse-long pid))))))))
-
-(defn in-progress?
-  "Whether a queued/running row can still finish by itself. `here?` says whether this process
-  has its job: a row with our own worker id but no job here is from before a restart (in a
-  container the process gets the same pid again)."
-  [{:keys [status worker] :as row} here?]
-  (and (jobs/pending? status)
-       (or here? (not (or (= worker this-worker) (orphaned? row))))))
-
 (defn claim-backtest!
   "Register a request for run `id`. Inserts a queued row if new; re-queues a failed
   or orphaned run; otherwise just counts the request. Returns {:row .. :enqueue? bool}."
@@ -529,7 +604,8 @@
             {:row (backtest tx id) :enqueue? true})
 
         :else
-        (do (jdbc/execute! tx ["UPDATE backtests SET requests=requests+1, last_requested_at=? WHERE id=?" ts id])
+        (do (jdbc/execute! tx ["UPDATE backtests SET requests=requests+1, last_requested_at=? WHERE id=?"
+                               (requested-at existing) id])
             {:row (backtest tx id) :enqueue? false})))))
 
 (defn screen [ds id]
@@ -559,7 +635,8 @@
             {:row (screen tx id) :enqueue? true})
 
         :else
-        (do (jdbc/execute! tx ["UPDATE screens SET requests=requests+1, last_requested_at=? WHERE id=?" ts id])
+        (do (jdbc/execute! tx ["UPDATE screens SET requests=requests+1, last_requested_at=? WHERE id=?"
+                               (requested-at existing) id])
             {:row existing :enqueue? false})))))
 
 (defn screen-started! [ds id]
